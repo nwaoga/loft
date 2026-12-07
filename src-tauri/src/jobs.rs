@@ -39,6 +39,8 @@ pub struct IndexState {
     lock: Arc<tokio::sync::Mutex<()>>,
     progress: Mutex<HashMap<i64, Progress>>,
     errors: Mutex<HashMap<i64, String>>,
+    /// Soft notes (partial index, etc.) — not failures.
+    notes: Mutex<HashMap<i64, String>>,
     watchers: Mutex<HashMap<i64, notify::RecommendedWatcher>>,
     watch_tx: UnboundedSender<i64>,
 }
@@ -52,6 +54,7 @@ impl IndexState {
                 lock: Arc::new(tokio::sync::Mutex::new(())),
                 progress: Mutex::new(HashMap::new()),
                 errors: Mutex::new(HashMap::new()),
+                notes: Mutex::new(HashMap::new()),
                 watchers: Mutex::new(HashMap::new()),
                 watch_tx,
             },
@@ -68,8 +71,10 @@ pub struct FolderInfo {
     status: String,
     file_count: u32,
     chunk_count: u32,
+    is_library: bool,
     progress: Option<Progress>,
     error: Option<String>,
+    note: Option<String>,
 }
 
 fn parse_id(id: &str) -> Result<i64, String> {
@@ -94,6 +99,19 @@ fn set_error(app: &AppHandle, folder_id: i64, error: Option<String>) {
         }
         None => {
             errors.remove(&folder_id);
+        }
+    }
+}
+
+fn set_note(app: &AppHandle, folder_id: i64, note: Option<String>) {
+    let state = app.state::<AppState>();
+    let mut notes = state.index.notes.lock().unwrap();
+    match note {
+        Some(n) => {
+            notes.insert(folder_id, n);
+        }
+        None => {
+            notes.remove(&folder_id);
         }
     }
 }
@@ -266,6 +284,7 @@ async fn run_job(app: &AppHandle, folder_id: i64, force: bool, cancel: Arc<Atomi
     }
     set_status(app, folder_id, "indexing");
     set_error(app, folder_id, None);
+    set_note(app, folder_id, None);
     emit_changed(app);
 
     // Started only if a picture actually needs describing; stopped when this
@@ -296,12 +315,13 @@ async fn run_job(app: &AppHandle, folder_id: i64, force: bool, cancel: Arc<Atomi
         Ok(summary) if summary.cancelled => set_status(app, folder_id, "pending"),
         Ok(summary) => {
             set_status(app, folder_id, "ready");
-            if let Some(note) = run_note(summary.failed, summary.partial) {
-                set_error(app, folder_id, Some(note));
-            }
+            set_error(app, folder_id, None);
+            // Partial / skipped-file messages are informational, not failures.
+            set_note(app, folder_id, run_note(summary.failed, summary.partial));
         }
         Err(err) => {
             set_status(app, folder_id, "error");
+            set_note(app, folder_id, None);
             set_error(app, folder_id, Some(err));
         }
     }
@@ -465,14 +485,17 @@ pub async fn on_embed_ready(app: AppHandle) {
 // ------------------------------ commands ---------------------------------
 
 fn folder_info(state: &AppState, row: crate::store::FolderRow) -> FolderInfo {
+    let is_library = Path::new(&row.path) == state.library_dir.as_path();
     FolderInfo {
         id: row.id.to_string(),
         progress: state.index.progress.lock().unwrap().get(&row.id).cloned(),
         error: state.index.errors.lock().unwrap().get(&row.id).cloned(),
+        note: state.index.notes.lock().unwrap().get(&row.id).cloned(),
         path: row.path,
         status: row.status,
         file_count: row.file_count,
         chunk_count: row.chunk_count,
+        is_library,
     }
 }
 
@@ -692,6 +715,7 @@ pub async fn delete_index(app: AppHandle, id: String) -> Result<(), String> {
     };
     drop(guard);
     set_error(&app, folder_id, None);
+    set_note(&app, folder_id, None);
     emit_changed(&app);
     result
 }
@@ -710,6 +734,67 @@ pub async fn remove_folder(app: AppHandle, id: String) -> Result<(), String> {
     };
     drop(guard);
     set_error(&app, folder_id, None);
+    set_note(&app, folder_id, None);
     emit_changed(&app);
     result
+}
+
+/// Stop an in-flight index run for this folder (or a pending one).
+#[tauri::command]
+pub fn cancel_index(app: AppHandle, id: String) -> Result<(), String> {
+    let folder_id = parse_id(&id)?;
+    cancel_folder(&app, folder_id);
+    emit_changed(&app);
+    Ok(())
+}
+
+/// Where the bundled `sample-docs` folder is, if this build can see it.
+fn sample_docs_dir() -> Option<PathBuf> {
+    let from_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|p| p.join("sample-docs"));
+    if let Some(path) = from_source {
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    if let Ok(mut exe) = std::env::current_exe() {
+        exe.pop();
+        let beside = exe.join("sample-docs");
+        if beside.is_dir() {
+            return Some(beside);
+        }
+        // macOS .app: Contents/MacOS → Resources/sample-docs
+        if let Some(contents) = exe.parent() {
+            let resources = contents.join("Resources").join("sample-docs");
+            if resources.is_dir() {
+                return Some(resources);
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub fn sample_docs_available() -> bool {
+    sample_docs_dir().is_some()
+}
+
+/// Add the bundled sample-docs folder (dev / local builds) and index it.
+#[tauri::command]
+pub fn add_sample_docs(app: AppHandle) -> Result<FolderInfo, String> {
+    let path = sample_docs_dir().ok_or_else(|| "sample-docs is not available in this build.".to_string())?;
+    let path = path.to_string_lossy().into_owned();
+    let (folder_id, info) = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let id = store.add_folder(&path)?;
+        let row = store.folder(id)?.ok_or("folder vanished")?;
+        drop(store);
+        (id, folder_info(&state, row))
+    };
+    start_watcher(&app, folder_id, &path);
+    request_index(&app, folder_id, false);
+    emit_changed(&app);
+    Ok(info)
 }

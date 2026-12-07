@@ -7,6 +7,8 @@
 
   let models = $state<ModelInfo[]>([]);
   let loading = $state(true);
+  let downloadingRecommended = $state(false);
+  let error = $state("");
 
   async function refresh() {
     models = await listModels();
@@ -18,15 +20,27 @@
   });
 
   async function onDownload(m: ModelInfo) {
-    await downloadModel(m.id, (p) => {
-      const found = models.find((x) => x.id === m.id);
-      if (found) found.downloadProgress = p;
-    });
-    await refresh();
+    error = "";
+    try {
+      await downloadModel(m.id, (p) => {
+        const found = models.find((x) => x.id === m.id);
+        if (found) found.downloadProgress = p;
+      });
+      await refresh();
+    } catch (e) {
+      error = String(e);
+      await refresh();
+    }
   }
+
   async function onSelect(m: ModelInfo) {
     if (!m.installed) return;
-    await selectModel(m.id);
+    error = "";
+    try {
+      await selectModel(m.id);
+    } catch (e) {
+      error = String(e);
+    }
     await refresh();
   }
 
@@ -40,16 +54,63 @@
     await refresh();
   }
 
-  let error = $state("");
+  /** Download (and select) the catalog-recommended chat + embedding models. */
+  async function downloadRecommended() {
+    const needed = models.filter((m) => m.recommended && !m.installed && m.downloadProgress == null);
+    if (!needed.length) return;
+    downloadingRecommended = true;
+    error = "";
+    try {
+      for (const m of needed) {
+        await downloadModel(m.id, (p) => {
+          const found = models.find((x) => x.id === m.id);
+          if (found) found.downloadProgress = p;
+        });
+        await selectModel(m.id);
+        await refresh();
+      }
+    } catch (e) {
+      error = String(e);
+      await refresh();
+    } finally {
+      downloadingRecommended = false;
+    }
+  }
+
   const chat = $derived(models.filter((m) => m.type === "chat"));
   const embed = $derived(models.filter((m) => m.type === "embed"));
   const vision = $derived(models.filter((m) => m.type === "vision"));
+  const recommendedPending = $derived(
+    models.filter((m) => m.recommended && (!m.installed || !m.selected)),
+  );
+  const showRecommendedCta = $derived(
+    !loading && recommendedPending.some((m) => !m.installed || m.downloadProgress != null),
+  );
 </script>
 
 <div class="models">
   {#if loading}
     <div class="muted">Loading…</div>
   {:else}
+    {#if showRecommendedCta}
+      <div class="recommend card">
+        <div class="recommend-main">
+          <div class="name">Recommended to start</div>
+          <div class="meta">
+            {models
+              .filter((m) => m.recommended)
+              .map((m) => m.name)
+              .join(" · ")}
+          </div>
+        </div>
+        <button class="dl" disabled={downloadingRecommended} onclick={downloadRecommended}>
+          <Icon name="download" size={13} stroke={2.2} />
+          {downloadingRecommended ? "Downloading…" : "Download recommended"}
+        </button>
+      </div>
+    {/if}
+    {#if error}<div class="hint error">{error}</div>{/if}
+
     <div class="section-label">Chat model</div>
     {#each chat as m (m.id)}
       {@render row(m)}
@@ -90,7 +151,6 @@
           </div>
         </div>
       {/each}
-      {#if error}<div class="hint error">{error}</div>{/if}
     {/if}
   {/if}
 </div>
@@ -98,7 +158,10 @@
 {#snippet row(m: ModelInfo)}
   <div class="model card" class:selected={m.selected}>
     <div class="model-main">
-      <div class="name">{m.name}</div>
+      <div class="name">
+        {m.name}
+        {#if m.recommended}<span class="badge">Recommended</span>{/if}
+      </div>
       <div class="meta">{m.params} · {m.quant} · {formatBytes(m.sizeBytes)} · {m.ctx.toLocaleString()} ctx</div>
       {#if m.downloadProgress != null}
         <div class="progress"><div style="width:{m.downloadProgress * 100}%"></div></div>
@@ -138,6 +201,7 @@
     font-size: 11.5px;
     color: var(--text-faint);
     margin: -3px 0 1px 2px;
+    line-height: 1.4;
   }
   .optional {
     margin-left: 6px;
@@ -148,11 +212,33 @@
     border-radius: 5px;
     padding: 1px 5px;
   }
-  .hint {
-    line-height: 1.4;
-  }
   .hint.error {
     color: var(--warn);
+    margin: 0 2px;
+  }
+  .recommend {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 11px 12px 11px 14px;
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+  }
+  .recommend-main {
+    flex: 1;
+    min-width: 0;
+  }
+  .badge {
+    margin-left: 7px;
+    font-size: 9.5px;
+    font-weight: 650;
+    letter-spacing: 0.4px;
+    text-transform: uppercase;
+    color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    border-radius: 5px;
+    padding: 1px 5px;
+    vertical-align: middle;
   }
   .model-action {
     display: flex;
@@ -209,7 +295,11 @@
       color 0.14s ease,
       transform 0.12s ease;
   }
-  .dl:hover {
+  .dl:disabled {
+    opacity: 0.65;
+    cursor: default;
+  }
+  .dl:hover:not(:disabled) {
     background: var(--accent-grad);
     color: white;
   }
@@ -217,7 +307,7 @@
     background: var(--accent);
     color: white;
   }
-  .dl:active,
+  .dl:active:not(:disabled),
   .use:active {
     transform: scale(0.96);
   }

@@ -56,6 +56,7 @@ struct ModelInfo {
     ctx: u32,
     installed: bool,
     selected: bool,
+    recommended: bool,
     download_progress: Option<f32>,
 }
 
@@ -116,6 +117,9 @@ struct CatalogEntry {
     mmproj_url: String,
     #[serde(default)]
     mmproj_sha256: String,
+    /// Suggested for first-run (chat + embedding pair).
+    #[serde(default)]
+    recommended: bool,
 }
 
 fn load_catalog() -> Vec<CatalogEntry> {
@@ -331,6 +335,7 @@ fn list_models(state: State<AppState>) -> Vec<ModelInfo> {
                 ctx: e.ctx,
                 installed: state.is_installed(e),
                 selected,
+                recommended: e.recommended,
                 download_progress: None,
             }
         })
@@ -1982,8 +1987,11 @@ pub fn run() {
             jobs::add_folder,
             jobs::add_documents,
             jobs::reindex_folder,
+            jobs::cancel_index,
             jobs::delete_index,
             jobs::remove_folder,
+            jobs::sample_docs_available,
+            jobs::add_sample_docs,
             ask,
             cancel_ask,
             list_conversations,
@@ -2033,8 +2041,7 @@ mod tests {
         // Measured on the sample folder (see rag::MIN_SCORE).
         assert_eq!(floor("nomic-embed-text-v1.5"), Some(0.45));
         assert_eq!(floor("embeddinggemma-300m"), Some(0.2));
-        // Not measured yet: takes the default.
-        assert_eq!(floor("bge-m3"), None);
+        assert_eq!(floor("bge-m3"), Some(0.42));
         // Only embedding models have one, and every one given is a sane similarity.
         for entry in &catalog {
             if let Some(score) = entry.min_score {

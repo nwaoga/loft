@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { ask, cancelAsk, getConversation, importConversation, openSource } from "../api";
+  import { addSampleDocs, ask, cancelAsk, getConversation, importConversation, openSource, sampleDocsAvailable } from "../api";
   import { ui, drop, type Tab } from "../state.svelte";
   import type { AskStats, Conversation, MessageStatus, SavedMessage, Source } from "../types";
   import { fileTag } from "../format";
+  import { renderAnswerMarkdown } from "../markdown";
   import { chatOptions, answerOptions, chatOptionsChanged } from "../chat-options.svelte";
   import Icon from "./Icon.svelte";
   import ChatOptions from "./ChatOptions.svelte";
@@ -58,6 +59,21 @@
   // "Chat & Answers" options: a sheet over the conversation, opened from the
   // button beside Send. Esc closes it (and must not also close the panel).
   let optionsOpen = $state(false);
+  let sampleAvailable = $state(false);
+  let sampleBusy = $state(false);
+
+  async function trySampleDocs() {
+    sampleBusy = true;
+    try {
+      await addSampleDocs();
+      ui.tab = "folders";
+    } catch (e) {
+      openError = String(e);
+    } finally {
+      sampleBusy = false;
+    }
+  }
+
   $effect(() => {
     if (!optionsOpen) return;
     // Caught on the way down, wherever the focus is, so that the panel's own
@@ -147,6 +163,7 @@
   }
 
   onMount(async () => {
+    sampleDocsAvailable().then((ok) => (sampleAvailable = ok));
     // Once: bring the conversation an older Loft kept in the webview's
     // storage into the chat history. (Left in place if that fails.)
     try {
@@ -408,16 +425,19 @@
   {/if}
 
   <div class="thread scroll" bind:this={threadEl} onscroll={onThreadScroll}>
-    {#if turns.length === 0 && !hint}
+    {#if turns.length === 0}
       <div class="examples">
         <div class="section-label">Try asking</div>
         {#each examples as ex}
-          <button class="card" disabled={!ready} onclick={() => { question = ex; submit(); }}>
+          <button class="card" disabled={!ready || !!hint} onclick={() => { question = ex; submit(); }}>
             <span class="ex-icon"><Icon name="search" size={13} /></span>
             <span class="ex-text">{ex}</span>
             <span class="ex-go"><Icon name="arrow-right" size={14} /></span>
           </button>
         {/each}
+        {#if hint?.tab === "folders"}
+          <p class="setup-hint">Add a folder in Folders, or drop files onto this window to keep them in your Loft library.</p>
+        {/if}
       </div>
     {/if}
 
@@ -432,7 +452,9 @@
           <div class="answer">
             {#if last && waiting}<p class="waiting">{waiting}</p>{/if}
             {#if t.answer}
-              <p>{t.answer}{#if last && busy}<span class="caret"></span>{/if}</p>
+              <div class="md">
+                {@html renderAnswerMarkdown(t.answer)}{#if last && busy}<span class="caret"></span>{/if}
+              </div>
             {:else if !(last && busy)}
               <p class="stopped">{t.status === "interrupted" ? "Loft was closed before an answer was written." : "Stopped before an answer."}</p>
             {/if}
@@ -502,10 +524,18 @@
     {#if hint}
       <div class="hint-card card">
         <span>{hint.text}</span>
-        {#if hint.tab}
-          {@const tab = hint.tab}
-          <button onclick={() => (ui.tab = tab)}>Open {tab === "settings" ? "Settings" : "Folders"}</button>
-        {/if}
+        <div class="hint-actions">
+          {#if hint.tab === "settings"}
+            <button onclick={() => (ui.tab = "settings")}>Open Settings</button>
+          {:else if hint.tab === "folders"}
+            <button onclick={() => (ui.tab = "folders")}>Add a folder</button>
+            {#if sampleAvailable}
+              <button class="secondary" disabled={sampleBusy} onclick={trySampleDocs}>
+                {sampleBusy ? "Adding…" : "Try sample-docs"}
+              </button>
+            {/if}
+          {/if}
+        </div>
       </div>
     {/if}
     {#if openError}<div class="error small">{openError}</div>{/if}
@@ -896,6 +926,12 @@
   .hint-card span {
     flex: 1;
   }
+  .hint-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex: none;
+  }
   .hint-card button {
     flex: none;
     font-size: 12.5px;
@@ -906,8 +942,64 @@
     padding: 6px 11px;
     transition: background 0.13s ease;
   }
-  .hint-card button:hover {
+  .hint-card button.secondary {
+    font-weight: 550;
+    color: var(--text-dim);
+  }
+  .hint-card button:hover:not(:disabled) {
     background: var(--raised-hover);
+  }
+  .hint-card button:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .setup-hint {
+    margin: 4px 2px 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-faint);
+  }
+  .md {
+    font-size: inherit;
+    line-height: 1.55;
+  }
+  .md :global(p) {
+    margin: 0 0 0.55em;
+  }
+  .md :global(p:last-child) {
+    margin-bottom: 0;
+  }
+  .md :global(ul),
+  .md :global(ol) {
+    margin: 0.2em 0 0.55em;
+    padding-left: 1.25em;
+  }
+  .md :global(li) {
+    margin: 0.15em 0;
+  }
+  .md :global(code) {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.92em;
+    padding: 0.08em 0.35em;
+    border-radius: 5px;
+    background: var(--field-bg);
+  }
+  .md :global(pre.md-code) {
+    margin: 0.4em 0 0.65em;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--field-bg);
+    overflow-x: auto;
+  }
+  .md :global(pre.md-code code) {
+    padding: 0;
+    background: transparent;
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: pre;
+  }
+  .md :global(strong) {
+    font-weight: 650;
   }
 
   /* Example questions */

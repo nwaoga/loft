@@ -27,11 +27,16 @@ pub const TOP_K: usize = 6;
 /// |----------------|-------------|-------------|-------|
 /// | Nomic Embed    | 0.47 - 0.58 | 0.57 - 0.84 | 0.45  |
 /// | EmbeddingGemma | 0.00 - 0.19 | 0.25 - 0.75 | 0.20  |
+/// | BGE-M3         | 0.24 - 0.41 | 0.45 - 0.71 | 0.42  |
 ///
 /// With Nomic the two overlap: the floor only removes the clearly unrelated,
 /// and in the overlap the chat model is told to say when the excerpts do not
 /// hold the answer. Nomic's floor applied to EmbeddingGemma threw away most
-/// answerable questions.
+/// answerable questions. BGE-M3 was measured the same way on `sample-docs`
+/// (dense FlagEmbedding / BAAI/bge-m3); thematically related but unanswerable
+/// questions still score ~0.48–0.51 and are left for the chat model to refuse.
+/// The default `MIN_SCORE` of 0.45 would have dropped answerable hits that
+/// scored 0.45–0.48.
 pub const MIN_SCORE: f32 = 0.45;
 /// Hits this far below the best one are noise and are left out.
 pub const SCORE_MARGIN: f32 = 0.12;

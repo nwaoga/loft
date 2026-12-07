@@ -4,6 +4,7 @@
 //!   changes arrive as notifications from the power manager (no polling, and
 //!   no window needed, so it works while the notch is hidden).
 //! * **Linux**: `/sys/class/power_supply` is read every 30 seconds.
+//! * **macOS**: `pmset -g batt` is polled every 30 seconds (and once at start).
 //! * **Elsewhere**: unknown, which Loft treats as mains power.
 //!
 //! This module only reports raw readings. Debouncing them into settled
@@ -189,7 +190,43 @@ mod imp {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::Callback;
+    use crate::inference::PowerSource;
+    use std::process::Command;
+
+    /// `pmset -g batt` prints a header like `Now drawing from 'AC Power'` or
+    /// `'Battery Power'`. That is enough for Loft's AC / battery profiles.
+    pub fn current() -> PowerSource {
+        let output = Command::new("pmset").args(["-g", "batt"]).output().ok();
+        let Some(output) = output else {
+            return PowerSource::Unknown;
+        };
+        let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+        if text.contains("battery power") {
+            PowerSource::Battery
+        } else if text.contains("ac power") || text.contains("ups power") {
+            PowerSource::Ac
+        } else {
+            PowerSource::Unknown
+        }
+    }
+
+    pub fn watch(on_change: Callback) {
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            on_change(current());
+        });
+    }
+
+    pub fn battery_drain_watts() -> Option<f32> {
+        // `pmset` does not expose watts directly; leave unset rather than guess.
+        None
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod imp {
     use super::Callback;
     use crate::inference::PowerSource;
