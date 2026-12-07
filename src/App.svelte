@@ -218,7 +218,10 @@
     }
     if (!ready) return { text: "Loading the models…" };
     if (folders && folders.length === 0) {
-      return { text: "No folders yet. Add one and Loft will index it.", tab: "folders" };
+      return {
+        text: "No folders yet. Add one, try sample-docs, or drop files onto the window.",
+        tab: "folders",
+      };
     }
     if (folders && folders.every((f) => f.chunkCount === 0)) {
       return indexing

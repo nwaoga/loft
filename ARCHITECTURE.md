@@ -387,8 +387,9 @@ plan + what is running + what failed + busy? ──► decision (inference::deci
   the current number at launch. A device that has gone stays in the list as unavailable.
 - **CPU only means it**: `--device none`, checked against the log like any other target.
 - **Power.** Windows delivers power-source changes through
-  `PowerSettingRegisterNotification` (no polling, no window). Readings are debounced for
-  three seconds, so duplicates and a loose charger do nothing.
+  `PowerSettingRegisterNotification` (no polling, no window). Linux reads
+  `/sys/class/power_supply` and macOS polls `pmset -g batt`, both every 30 seconds.
+  Readings are debounced for three seconds, so duplicates and a loose charger do nothing.
 - **Hardware list.** Graphics cards and NPUs come from SetupAPI device classes, with driver
   versions, not from DXGI: creating a DXGI factory in the same process as Windows' OCR and
   PDF engines stopped the process from exiting.
@@ -503,8 +504,8 @@ names the script to run. The user's own folders and settings are not read or cha
   laptop. Other NPUs, drivers and models are unknown.
 - The relevance floor is per embedding model, because each model scores on its own scale
   (best match per question on the sample folder: Nomic 0.47 to 0.58 for unrelated questions
-  and 0.57 to 0.84 for answerable ones; EmbeddingGemma 0.00 to 0.19 and 0.25 to 0.75). It has
-  been measured for those two only: BGE-M3 takes the default.
+  and 0.57 to 0.84 for answerable ones; EmbeddingGemma 0.00 to 0.19 and 0.25 to 0.75;
+  BGE-M3 0.24 to 0.41 and 0.45 to 0.71). Floors in `catalog.json`: 0.45 / 0.20 / 0.42.
 - Energy use has not been measured: that needs the performance test to be run on battery.
 - The engine choices are global, not per model.
 - Code is indexed as plain text: chunks ignore function boundaries and search is by meaning

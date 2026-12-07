@@ -13,6 +13,8 @@ export interface ModelInfo {
   ctx: number;
   installed: boolean;
   selected: boolean;
+  /** Catalog-recommended default for first-run. */
+  recommended: boolean;
   /** 0..1 while downloading, else null */
   downloadProgress: number | null;
 }
@@ -30,6 +32,8 @@ export interface FolderInfo {
   status: FolderStatus;
   fileCount: number;
   chunkCount: number;
+  /** Loft's own drop-target library (`<app data>/Library`). */
+  isLibrary?: boolean;
   /** present while status === "indexing" */
   progress?: {
     done: number;
@@ -39,7 +43,10 @@ export interface FolderInfo {
     chunksDone?: number;
     chunksTotal?: number;
   };
+  /** Hard failure for this folder. */
   error?: string;
+  /** Informational note (e.g. large files only partly indexed). */
+  note?: string;
 }
 
 /** What happened to the files dropped on the window. Each list holds names. */

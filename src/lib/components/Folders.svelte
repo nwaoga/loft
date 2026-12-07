@@ -3,7 +3,10 @@
   import {
     listFolders,
     addFolder,
+    addSampleDocs,
+    sampleDocsAvailable,
     reindexFolder,
+    cancelIndex,
     deleteIndex,
     removeFolder,
     onFoldersChanged,
@@ -15,6 +18,9 @@
   let folders = $state<FolderInfo[]>([]);
   let loading = $state(true);
   let actionError = $state("");
+  let sampleAvailable = $state(false);
+  /** Pending confirmation: which folder + which destructive action. */
+  let confirming = $state<{ id: string; action: "reindex" | "deleteIndex" | "remove" } | null>(null);
 
   async function refresh() {
     try {
@@ -27,6 +33,7 @@
   onMount(() => {
     let unsub = () => {};
     refresh().then(() => (loading = false));
+    sampleDocsAvailable().then((ok) => (sampleAvailable = ok));
     // Live status + progress pushed from the indexer.
     onFoldersChanged(refresh).then((un) => (unsub = un));
     return () => unsub();
@@ -34,6 +41,7 @@
 
   async function run(action: () => Promise<unknown>) {
     actionError = "";
+    confirming = null;
     try {
       await action();
     } catch (e) {
@@ -43,9 +51,31 @@
   }
 
   const onAdd = () => run(addFolder);
-  const onReindex = (id: string) => run(() => reindexFolder(id));
-  const onDeleteIndex = (id: string) => run(() => deleteIndex(id));
-  const onRemove = (id: string) => run(() => removeFolder(id));
+  const onSample = () => run(addSampleDocs);
+  const onCancel = (id: string) => run(() => cancelIndex(id));
+
+  function askConfirm(id: string, action: "reindex" | "deleteIndex" | "remove") {
+    confirming = { id, action };
+  }
+
+  function confirmLabel(action: "reindex" | "deleteIndex" | "remove"): string {
+    switch (action) {
+      case "reindex":
+        return "Rebuild this folder's index from scratch?";
+      case "deleteIndex":
+        return "Delete indexed data? The folder stays in the list.";
+      case "remove":
+        return "Remove this folder from Loft? Your files are not touched.";
+    }
+  }
+
+  function doConfirm() {
+    if (!confirming) return;
+    const { id, action } = confirming;
+    if (action === "reindex") return run(() => reindexFolder(id));
+    if (action === "deleteIndex") return run(() => deleteIndex(id));
+    return run(() => removeFolder(id));
+  }
 
   function statusLabel(f: FolderInfo): string {
     switch (f.status) {
@@ -70,6 +100,12 @@
     <span class="add-icon"><Icon name="plus" size={15} stroke={2.2} /></span>
     Add a folder
   </button>
+  {#if sampleAvailable && !folders.some((f) => f.path.replace(/\\/g, "/").endsWith("/sample-docs") || basename(f.path) === "sample-docs")}
+    <button class="add sample" onclick={onSample}>
+      <span class="add-icon"><Icon name="folder" size={15} stroke={1.8} /></span>
+      Try sample-docs
+    </button>
+  {/if}
   {#if actionError}<div class="note note-error">{actionError}</div>{/if}
 
   {#if loading}
@@ -77,15 +113,24 @@
   {:else if folders.length === 0}
     <div class="empty">
       <span class="empty-icon"><Icon name="folder" size={22} stroke={1.6} /></span>
-      No folders yet. Add one and Loft will index it and keep it up to date.
+      No folders yet. Add one, or drop files onto the window — they are kept in your Loft library and indexed.
     </div>
   {:else}
     {#each folders as f (f.id)}
       <div class="folder card">
         <span class="folder-icon status-{f.status}"><Icon name="folder" size={17} stroke={1.7} /></span>
         <div class="folder-main">
-          <div class="name" title={f.path}>{basename(f.path)}</div>
-          <div class="path">{f.path}</div>
+          <div class="name" title={f.path}>
+            {f.isLibrary ? "Library" : basename(f.path)}
+            {#if f.isLibrary}<span class="badge" title="Files you drop onto Loft are copied here">Loft library</span>{/if}
+          </div>
+          <div class="path">
+            {#if f.isLibrary}
+              Copies of dropped files · {f.path}
+            {:else}
+              {f.path}
+            {/if}
+          </div>
           <div class="status status-{f.status}">
             {#if f.status === "indexing"}<span class="spin"></span>{/if}
             {statusLabel(f)}
@@ -100,18 +145,34 @@
               </div>
             {/if}
           {/if}
-          {#if f.error && f.status !== "error"}<div class="note">{f.error}</div>{/if}
+          {#if f.error && f.status === "error"}<div class="note note-error">{f.error}</div>{/if}
+          {#if f.note}<div class="note note-info">{f.note}</div>{/if}
+          {#if confirming?.id === f.id}
+            <div class="confirm" role="alertdialog" aria-label={confirmLabel(confirming.action)}>
+              <span>{confirmLabel(confirming.action)}</span>
+              <button class="danger" onclick={doConfirm}>
+                {confirming.action === "remove" ? "Remove" : confirming.action === "deleteIndex" ? "Delete" : "Rebuild"}
+              </button>
+              <button onclick={() => (confirming = null)}>Cancel</button>
+            </div>
+          {/if}
         </div>
         <div class="actions">
-          <button class="icon-btn" title="Rebuild this folder's index" aria-label="Rebuild index" onclick={() => onReindex(f.id)}>
-            <Icon name="refresh" size={14} />
-          </button>
-          <button class="icon-btn" title="Delete indexed data (keeps the folder in the list)" aria-label="Delete indexed data" onclick={() => onDeleteIndex(f.id)}>
-            <Icon name="trash" size={14} />
-          </button>
-          <button class="icon-btn danger" title="Remove folder from Loft (your files are not touched)" aria-label="Remove folder" onclick={() => onRemove(f.id)}>
-            <Icon name="x" size={15} />
-          </button>
+          {#if f.status === "indexing" || f.status === "pending"}
+            <button class="icon-btn" title="Stop indexing" aria-label="Stop indexing" onclick={() => onCancel(f.id)}>
+              <Icon name="stop" size={13} />
+            </button>
+          {:else}
+            <button class="icon-btn" title="Rebuild this folder's index" aria-label="Rebuild index" onclick={() => askConfirm(f.id, "reindex")}>
+              <Icon name="refresh" size={14} />
+            </button>
+            <button class="icon-btn" title="Delete indexed data (keeps the folder in the list)" aria-label="Delete indexed data" onclick={() => askConfirm(f.id, "deleteIndex")}>
+              <Icon name="trash" size={14} />
+            </button>
+            <button class="icon-btn danger" title="Remove folder from Loft (your files are not touched)" aria-label="Remove folder" onclick={() => askConfirm(f.id, "remove")}>
+              <Icon name="x" size={15} />
+            </button>
+          {/if}
         </div>
       </div>
     {/each}
@@ -144,6 +205,11 @@
     color: var(--text);
     background: var(--field-bg);
     border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  }
+  .add.sample {
+    border-style: solid;
+    padding: 9px 13px;
+    font-weight: 550;
   }
   .add-icon {
     display: grid;
@@ -205,6 +271,18 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .badge {
+    margin-left: 7px;
+    font-size: 9.5px;
+    font-weight: 650;
+    letter-spacing: 0.35px;
+    text-transform: uppercase;
+    color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    border-radius: 5px;
+    padding: 1px 5px;
+    vertical-align: middle;
+  }
   .path {
     font-size: 11.5px;
     color: var(--text-faint);
@@ -257,11 +335,43 @@
   .note {
     font-size: 11.5px;
     line-height: 1.4;
-    color: var(--warn);
     margin-top: 4px;
+  }
+  .note-info {
+    color: var(--text-dim);
   }
   .note-error {
     color: var(--bad);
+  }
+  .confirm {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--field-bg);
+    font-size: 12px;
+    color: var(--text-dim);
+    line-height: 1.4;
+  }
+  .confirm span {
+    flex: 1 1 100%;
+  }
+  .confirm button {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: var(--field-bg-hover);
+    color: var(--text);
+  }
+  .confirm button.danger {
+    color: var(--bad);
+  }
+  .confirm button:hover {
+    background: var(--raised-hover);
   }
   .progress {
     margin-top: 8px;

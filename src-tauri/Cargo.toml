@@ -48,6 +48,10 @@ windows = { version = "0.62", features = [
     "Win32_System_Power", "Win32_System_SystemServices", "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Parent-death signal for llama-server on Linux (PR_SET_PDEATHSIG).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Hashing a 2 GB model in an unoptimised debug build takes minutes.
 [profile.dev.package.sha2]
 opt-level = 3

@@ -67,6 +67,11 @@
     const rebuild = $('[aria-label="Rebuild index"]');
     if (!rebuild) fail("no folder to rebuild");
     rebuild.click();
+    // Rebuild now asks for confirmation before starting.
+    await sleep(80);
+    const confirm = $$(".folders .confirm button").find((b) => text(b) === "Rebuild");
+    if (!confirm) fail("rebuild confirmation did not appear");
+    confirm.click();
     await waitFor(async () => {
       const folders = await invoke("list_folders");
       const sample = folders.find((f) => String(f.path).endsWith("sample-docs"));

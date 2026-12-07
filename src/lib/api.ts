@@ -48,13 +48,13 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let mockModels: ModelInfo[] = [
-  { id: "qwen2.5-3b-instruct-q4", name: "Qwen2.5 3B Instruct", type: "chat", params: "3B", quant: "Q4_K_M", sizeBytes: 2_020_000_000, ctx: 32768, installed: true, selected: true, downloadProgress: null },
-  { id: "llama-3.2-3b-instruct-q4", name: "Llama 3.2 3B Instruct", type: "chat", params: "3B", quant: "Q4_K_M", sizeBytes: 2_020_000_000, ctx: 131072, installed: false, selected: false, downloadProgress: null },
-  { id: "gemma-3-4b-it-q4", name: "Gemma 3 4B Instruct", type: "chat", params: "4B", quant: "Q4_K_M", sizeBytes: 2_490_000_000, ctx: 8192, installed: false, selected: false, downloadProgress: null },
-  { id: "phi-3.5-mini-q4", name: "Phi 3.5 Mini", type: "chat", params: "3.8B", quant: "Q4_K_M", sizeBytes: 2_200_000_000, ctx: 131072, installed: false, selected: false, downloadProgress: null },
-  { id: "nomic-embed-text-v1.5", name: "Nomic Embed Text v1.5", type: "embed", params: "137M", quant: "F16", sizeBytes: 274_000_000, ctx: 8192, installed: true, selected: true, downloadProgress: null },
-  { id: "bge-m3", name: "BGE-M3 (multilingual)", type: "embed", params: "567M", quant: "F16", sizeBytes: 1_130_000_000, ctx: 8192, installed: false, selected: false, downloadProgress: null },
-  { id: "embeddinggemma-300m", name: "EmbeddingGemma 300M", type: "embed", params: "300M", quant: "Q8_0", sizeBytes: 320_000_000, ctx: 2048, installed: false, selected: false, downloadProgress: null },
+  { id: "qwen2.5-3b-instruct-q4", name: "Qwen2.5 3B Instruct", type: "chat", params: "3B", quant: "Q4_K_M", sizeBytes: 2_020_000_000, ctx: 32768, installed: true, selected: true, recommended: true, downloadProgress: null },
+  { id: "llama-3.2-3b-instruct-q4", name: "Llama 3.2 3B Instruct", type: "chat", params: "3B", quant: "Q4_K_M", sizeBytes: 2_020_000_000, ctx: 131072, installed: false, selected: false, recommended: false, downloadProgress: null },
+  { id: "gemma-3-4b-it-q4", name: "Gemma 3 4B Instruct", type: "chat", params: "4B", quant: "Q4_K_M", sizeBytes: 2_490_000_000, ctx: 8192, installed: false, selected: false, recommended: false, downloadProgress: null },
+  { id: "phi-3.5-mini-q4", name: "Phi 3.5 Mini", type: "chat", params: "3.8B", quant: "Q4_K_M", sizeBytes: 2_200_000_000, ctx: 131072, installed: false, selected: false, recommended: false, downloadProgress: null },
+  { id: "nomic-embed-text-v1.5", name: "Nomic Embed Text v1.5", type: "embed", params: "137M", quant: "F16", sizeBytes: 274_000_000, ctx: 8192, installed: true, selected: true, recommended: true, downloadProgress: null },
+  { id: "bge-m3", name: "BGE-M3 (multilingual)", type: "embed", params: "567M", quant: "F16", sizeBytes: 1_130_000_000, ctx: 8192, installed: false, selected: false, recommended: false, downloadProgress: null },
+  { id: "embeddinggemma-300m", name: "EmbeddingGemma 300M", type: "embed", params: "300M", quant: "Q8_0", sizeBytes: 320_000_000, ctx: 2048, installed: false, selected: false, recommended: false, downloadProgress: null },
   {
     id: "smolvlm-500m-q8",
     name: "SmolVLM 500M",
@@ -65,6 +65,7 @@ let mockModels: ModelInfo[] = [
     ctx: 8192,
     installed: true,
     selected: false,
+    recommended: false,
     downloadProgress: null,
   },
 ];
@@ -755,7 +756,7 @@ export async function addDocuments(paths: string[]): Promise<AddDocumentsResult>
   const names = paths.map((p) => p.split(/[\\/]/).pop() || p);
   let lib = mockFolders.find((f) => f.path.endsWith("Library"));
   if (!lib) {
-    lib = { id: "lib", path: "~/Loft/Library", status: "ready", fileCount: 0, chunkCount: 0 };
+    lib = { id: "lib", path: "~/Loft/Library", status: "ready", fileCount: 0, chunkCount: 0, isLibrary: true };
     mockFolders = [...mockFolders, lib];
   }
   lib.fileCount += names.length;
@@ -787,6 +788,13 @@ export async function reindexFolder(id: string): Promise<void> {
   if (f) f.status = "indexing";
 }
 
+/** Stop indexing for a folder (in-flight or queued). */
+export async function cancelIndex(id: string): Promise<void> {
+  if (isTauri()) return invoke<void>("cancel_index", { id });
+  const f = mockFolders.find((x) => x.id === id);
+  if (f && (f.status === "indexing" || f.status === "pending")) f.status = "ready";
+}
+
 export async function deleteIndex(id: string): Promise<void> {
   if (isTauri()) return invoke<void>("delete_index", { id });
   const f = mockFolders.find((x) => x.id === id);
@@ -799,6 +807,29 @@ export async function deleteIndex(id: string): Promise<void> {
 export async function removeFolder(id: string): Promise<void> {
   if (isTauri()) return invoke<void>("remove_folder", { id });
   mockFolders = mockFolders.filter((x) => x.id !== id);
+}
+
+/** True when this build can see the bundled sample-docs folder. */
+export async function sampleDocsAvailable(): Promise<boolean> {
+  if (isTauri()) return invoke<boolean>("sample_docs_available");
+  return true;
+}
+
+/** Add and index the bundled sample-docs folder. */
+export async function addSampleDocs(): Promise<FolderInfo> {
+  if (isTauri()) return invoke<FolderInfo>("add_sample_docs");
+  const existing = mockFolders.find((f) => f.path.includes("sample-docs"));
+  if (existing) return structuredClone(existing);
+  const f: FolderInfo = {
+    id: "sample",
+    path: "~/Projects/loft/sample-docs",
+    status: "indexing",
+    fileCount: 0,
+    chunkCount: 0,
+    progress: { done: 0, total: 7, current: "project-plan.md" },
+  };
+  mockFolders = [...mockFolders, f];
+  return structuredClone(f);
 }
 
 let mockAskStopped = false;
