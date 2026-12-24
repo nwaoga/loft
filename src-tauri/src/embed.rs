@@ -16,8 +16,29 @@ struct EmbeddingItem {
     embedding: Vec<f32>,
 }
 
-/// Embed `inputs` (in order) using the embedding server on `port`.
-pub async fn embed(port: u16, inputs: &[String]) -> Result<Vec<Vec<f32>>, String> {
+/// Why an embedding request did not return vectors. The two cases call for
+/// opposite reactions while indexing: a refused input can be shortened or left
+/// out, but a server that is not answering must never be mistaken for one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EmbedError {
+    /// The server answered and refused these inputs (too many tokens, say).
+    Rejected(String),
+    /// No usable answer: the server is down, still loading, timed out, or
+    /// replied with something that is not an embedding response.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for EmbedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EmbedError::Rejected(reason) | EmbedError::Unavailable(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// Embed `inputs` (in order) using the embedding server on `port`, saying
+/// which kind of failure it was.
+pub async fn try_embed(port: u16, inputs: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
@@ -28,25 +49,36 @@ pub async fn embed(port: u16, inputs: &[String]) -> Result<Vec<Vec<f32>>, String
         .timeout(std::time::Duration::from_secs(300))
         .send()
         .await
-        .map_err(|e| format!("embedding request failed: {e}"))?;
+        .map_err(|e| EmbedError::Unavailable(format!("embedding request failed: {e}")))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("embedding server returned {status}: {body}"));
+        let reason = format!("embedding server returned {status}: {body}");
+        // 503 is llama-server still loading its model: not a verdict on the input.
+        return Err(if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            EmbedError::Unavailable(reason)
+        } else {
+            EmbedError::Rejected(reason)
+        });
     }
     let mut parsed: EmbeddingsResponse = resp
         .json()
         .await
-        .map_err(|e| format!("bad embedding response: {e}"))?;
+        .map_err(|e| EmbedError::Unavailable(format!("bad embedding response: {e}")))?;
     if parsed.data.len() != inputs.len() {
-        return Err(format!(
+        return Err(EmbedError::Unavailable(format!(
             "embedding count mismatch: sent {}, got {}",
             inputs.len(),
             parsed.data.len()
-        ));
+        )));
     }
     parsed.data.sort_by_key(|d| d.index);
     Ok(parsed.data.into_iter().map(|d| d.embedding).collect())
+}
+
+/// Embed `inputs` (in order) using the embedding server on `port`.
+pub async fn embed(port: u16, inputs: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    try_embed(port, inputs).await.map_err(|e| e.to_string())
 }
 
 /// Embed a single string.

@@ -15,6 +15,19 @@ long time to index and made poor answers. The folder says how many files were cu
 folder indexed before this limit keeps those files whole until it is rebuilt (**Rebuild
 index** in Folders).
 
+What happens when something goes wrong part-way:
+
+- **The embedding model stops answering.** The file being indexed is not stored at all, so it
+  cannot be left half-indexed and then skipped as unchanged. The run ends with an error, and
+  when the model is running again the folder is indexed again on its own. Only text the model
+  *refuses* (too long for it) is shortened or left out.
+- **Part of the folder cannot be opened** (a network share that dropped, a cloud folder that
+  is offline, a permission error). Files that were indexed from there are kept, not treated
+  as deleted, and the folder says so.
+- **A file cannot be read as its type** (a damaged or password-protected document). Loft
+  remembers that against the file's contents and does not try again until the file changes.
+  The folder goes on saying how many files could not be read.
+
 ## How answers work
 
 1. The question is embedded and the 6 nearest chunks are fetched from the index.

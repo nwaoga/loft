@@ -700,14 +700,17 @@ async fn reconcile_engine(app: &AppHandle, engine: Engine, inventory: &Inventory
             // A new or changed embedding model: (re)build what needs indexing.
             // A change of device alone leaves the index as it is.
             if engine == Engine::Embed && ready {
-                let changed = {
-                    let mut inf = state.engines.state.lock().unwrap();
-                    let changed = inf.indexed_with.as_deref() != Some(model_id.as_str());
-                    inf.indexed_with = Some(model_id.clone());
-                    changed
-                };
+                let changed = state.engines.state.lock().unwrap().indexed_with.as_deref() != Some(model_id.as_str());
                 if changed {
-                    crate::jobs::on_embed_ready(app.clone()).await;
+                    // Remembered only once the index really is prepared for
+                    // this model: a failed attempt is made again next time.
+                    if crate::jobs::on_embed_ready(app.clone()).await {
+                        state.engines.state.lock().unwrap().indexed_with = Some(model_id.clone());
+                    }
+                } else {
+                    // Same model, new server (a crash, or another device):
+                    // pick up any indexing run the old one's stopping ended.
+                    crate::jobs::resume_interrupted(app);
                 }
             }
         }

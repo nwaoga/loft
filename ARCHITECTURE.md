@@ -148,7 +148,8 @@ vec_chunks(chunk_id, embedding)       sqlite-vec virtual table, cosine distance
    incremental index run.
 5. From then on: watch the power source, and check the two servers every 3 seconds. A server
    that has exited is restarted through the same reconcile step (at most 3 times in 5
-   minutes).
+   minutes). When the embedding server comes back with the same model, folders whose run it
+   cut short (`error`, `pending`, `indexing`) are queued again.
 
 ### Indexing a folder
 

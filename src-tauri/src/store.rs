@@ -270,7 +270,7 @@ impl Store {
             .conn
             .prepare(
                 "SELECT f.id, f.path, f.status,
-                        (SELECT COUNT(*) FROM files fi WHERE fi.folder_id = f.id),
+                        (SELECT COUNT(*) FROM files fi WHERE fi.folder_id = f.id AND fi.kind != 'unreadable'),
                         (SELECT COUNT(*) FROM chunks c
                            JOIN files fi ON fi.id = c.file_id
                           WHERE fi.folder_id = f.id)
@@ -369,7 +369,19 @@ impl Store {
         rows.collect::<Result<Vec<String>, _>>().map_err(e)
     }
 
-    /// True when `path` is a file currently in the index.
+    /// How many of a folder's files are recorded as unreadable: their bytes
+    /// could not be parsed, and are not tried again until they change.
+    pub fn unreadable_files(&self, folder_id: i64) -> Result<u32, String> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE folder_id = ?1 AND kind = 'unreadable'",
+                [folder_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as u32)
+            .map_err(e)
+    }
+
     /// The content hash of the indexed file at `path`, if it is indexed.
     /// (Chat history records it with a citation, to tell later whether the
     /// file is still the one that was cited.)
