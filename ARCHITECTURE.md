@@ -59,12 +59,13 @@ GPU build be swapped for a CPU build at run time.
 | `lib/components/History.svelte` | The conversations panel: search, date groups, resume, rename, delete. |
 | `lib/components/Folders.svelte` | Folder list with status, progress and actions. |
 | `lib/components/Settings.svelte` | Theme, placement, display, models, performance, launch at login, quit. |
-| `lib/components/Models.svelte` | Chat, embedding and picture models: download, select. |
+| `lib/components/Models.svelte` | Chat, embedding and picture models: download (with cancel), select. "Recommended setup" downloads and selects the catalog's `recommended` chat and embedding models, for whichever of the two kinds has no model in use; a kind that has one is left alone. |
 | `lib/components/Performance.svelte` | Performance & battery: what is running, the two choices, trying an engine or the NPU, installing engines, logs. |
 | `lib/components/Benchmark.svelte` | Test performance: progress, results, recommendations. |
 | `lib/api.ts` | Every call to the backend, with mock data when run in a plain browser. |
 | `lib/state.svelte.ts` | Panel state: expanded, current tab, answer in progress. |
 | `lib/chat-options.svelte.ts` | Chat options and their persistence. |
+| `lib/markdown.ts` | An answer's Markdown to HTML (headings, lists, tables, code, emphasis). Everything the model wrote is escaped before a tag is added; links are shown as text, never as something to click. No dependency. |
 | `lib/theme.svelte.ts`, `lib/placement.svelte.ts`, `lib/window-style.svelte.ts` | Theme, notch placement, and window style (notch or floating, living in the tray). |
 | `lib/types.ts` | Data shapes shared with the Rust side. |
 | `app.css` | Theme variables and shared styles. |
@@ -126,6 +127,8 @@ folders(id, path, added_at, status)
 files(id, folder_id, path, hash, mtime, size, kind, indexed_at)
 chunks(id, file_id, ordinal, text, page)
 vec_chunks(chunk_id, embedding)       sqlite-vec virtual table, cosine distance
+fts_chunks(text)                      FTS5 index over chunks.text (no copy of the text),
+                                      kept in step by triggers on chunks
 ```
 
 - A file is re-read only when it changed: modified time and size are compared first, then a
@@ -205,10 +208,18 @@ question ─► [rewrite if follow-up] ─► embed ─► search ─► select 
 1. **Rewrite** (follow-ups only): the chat model turns "Where?" into a question that stands
    on its own, guided by four worked examples. If the result is unusable, the previous
    question is searched for together with the new one.
-2. **Search**: the 6 nearest chunks by cosine similarity.
-3. **Select**: nothing if the best match is below the embedding model's floor (`minScore` in
-   the catalog: 0.45 for Nomic, 0.20 for EmbeddingGemma, 0.45 where none is given); otherwise
-   the matches within 0.12 of the best, up to about 6,400 bytes.
+2. **Search**: the 6 nearest chunks by cosine similarity, and up to 3 chunks by keyword
+   (`Store::keyword_search`, BM25). Only the question's selective words are looked up: those
+   held by at most 1 chunk in 100 (or 3 chunks in a small index), so a name, number or code
+   counts and an everyday word does not. A word with punctuation inside ("INV-2024-0113")
+   matches as a phrase. Matching ignores case and accents; there is no stemming.
+3. **Select**: by meaning, nothing if the best match is below the embedding model's floor
+   (`minScore` in the catalog: 0.45 for Nomic, 0.20 for EmbeddingGemma, 0.45 where none is
+   given); otherwise the matches within 0.12 of the best, up to about 6,400 bytes. The
+   keyword hits are then merged in by rank (reciprocal rank fusion, `with_keyword_hits`)
+   within the same byte budget. They need no minimum similarity, so a question that only a
+   keyword hit answers reaches the chat model instead of being declined; their score shown
+   in the sources is still their cosine similarity, which can be low.
 4. **Prompt**: rules, up to 4 earlier turns (about 2,400 bytes), the excerpts labelled with
    file and location, and the question.
 5. **Stream**: tokens are forwarded to the UI as events. Token counts come from the server's
@@ -286,7 +297,7 @@ conversation that was opened from the history goes on being saved either way.
 ## The UI contract
 
 **Commands** (UI → core): `get_runtime_status`, `list_models`, `select_model`,
-`set_picture_model`, `download_model`, `list_folders`, `add_folder`, `reindex_folder`,
+`set_picture_model`, `download_model`, `cancel_download`, `list_folders`, `add_folder`, `reindex_folder`,
 `delete_index`, `remove_folder`, `ask`, `cancel_ask`, `list_conversations`,
 `get_conversation`, `rename_conversation`, `delete_conversation`, `import_conversation`,
 `open_source`, `set_expanded`,
@@ -508,8 +519,9 @@ names the script to run. The user's own folders and settings are not read or cha
   been measured for those two only: BGE-M3 takes the default.
 - Energy use has not been measured: that needs the performance test to be run on battery.
 - The engine choices are global, not per model.
-- Code is indexed as plain text: chunks ignore function boundaries and search is by meaning
-  only, with no keyword search.
+- Code is indexed as plain text: chunks ignore function boundaries.
+- Keyword search has been checked with unit tests only, not measured on real folders: the
+  "1 chunk in 100" rule and the 3-hit limit are first guesses.
 - An answer sees at most 6 excerpts, so "summarise everything" covers only what matched.
 - The conversation on screen is held by the UI and sent with each question; the core keeps
   no chat state between questions, only the saved history.

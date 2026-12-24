@@ -1,12 +1,16 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { listModels, downloadModel, selectModel, setPictureModel } from "../api";
+  import { listModels, downloadModel, cancelDownload, selectModel, setPictureModel, DOWNLOAD_CANCELLED } from "../api";
   import type { ModelInfo } from "../types";
   import { formatBytes } from "../format";
   import Icon from "./Icon.svelte";
 
   let models = $state<ModelInfo[]>([]);
   let loading = $state(true);
+  let error = $state("");
+  const chat = $derived(models.filter((m) => m.type === "chat"));
+  const embed = $derived(models.filter((m) => m.type === "embed"));
+  const vision = $derived(models.filter((m) => m.type === "vision"));
 
   async function refresh() {
     models = await listModels();
@@ -17,17 +21,86 @@
     loading = false;
   });
 
-  async function onDownload(m: ModelInfo) {
-    await downloadModel(m.id, (p) => {
-      const found = models.find((x) => x.id === m.id);
-      if (found) found.downloadProgress = p;
-    });
-    await refresh();
+  /** How far each download under way has got (0..1), by model id. Kept apart
+   *  from `models`, which is fetched afresh whenever something changes. */
+  let progress = $state<Record<string, number>>({});
+
+  /** Download a model. Resolves to whether it is now installed; a failure is
+   *  shown, a download the user stopped is not one. */
+  async function onDownload(m: ModelInfo): Promise<boolean> {
+    error = "";
+    progress[m.id] = 0;
+    try {
+      await downloadModel(m.id, (p) => (progress[m.id] = p));
+      return true;
+    } catch (e) {
+      if (String(e) !== DOWNLOAD_CANCELLED) error = `${m.name} could not be downloaded: ${e}`;
+      return false;
+    } finally {
+      delete progress[m.id];
+      await refresh();
+    }
   }
-  async function onSelect(m: ModelInfo) {
-    if (!m.installed) return;
-    await selectModel(m.id);
-    await refresh();
+  async function onSelect(m: ModelInfo): Promise<boolean> {
+    error = "";
+    try {
+      await selectModel(m.id);
+      return true;
+    } catch (e) {
+      error = String(e);
+      return false;
+    } finally {
+      await refresh();
+    }
+  }
+
+  // Recommended setup: one button for a new user. For each kind of model
+  // Loft cannot work without (chat, embedding) that has none in use yet, it
+  // downloads the catalog's recommended one and switches it on. A kind that
+  // already has a model in use is left alone, so nothing the user chose is
+  // changed and no folder is re-indexed.
+  const toSetUp = $derived(
+    [chat, embed]
+      .filter((kind) => !kind.some((m) => m.installed && m.selected))
+      .map((kind) => kind.find((m) => m.recommended))
+      .filter((m): m is ModelInfo => !!m)
+      // The small one first: searching works while the chat model arrives.
+      .sort((a, b) => a.sizeBytes - b.sizeBytes),
+  );
+  /** The models of a setup under way, as they were when it began. */
+  let setup = $state<ModelInfo[] | null>(null);
+  let stopping = false;
+  const isInstalled = (id: string) => models.some((m) => m.id === id && m.installed);
+  const bytesLeft = (list: ModelInfo[]) => list.filter((m) => !isInstalled(m.id)).reduce((n, m) => n + m.sizeBytes, 0);
+  /** How much of the setup's download has arrived, 0..1. */
+  const setupProgress = $derived.by(() => {
+    if (!setup) return 0;
+    const all = setup.filter((m) => !m.installed);
+    const total = all.reduce((n, m) => n + m.sizeBytes, 0);
+    const got = all.reduce((n, m) => n + m.sizeBytes * (isInstalled(m.id) ? 1 : (progress[m.id] ?? 0)), 0);
+    return total ? got / total : 1;
+  });
+  const setupNow = $derived(setup?.find((m) => progress[m.id] != null) ?? null);
+
+  async function setUpRecommended() {
+    if (setup || !toSetUp.length) return;
+    const plan = [...toSetUp];
+    setup = plan;
+    stopping = false;
+    try {
+      for (const m of plan) {
+        if (!isInstalled(m.id) && !(await onDownload(m))) return;
+        if (stopping || !(await onSelect(m))) return;
+      }
+    } finally {
+      setup = null;
+    }
+  }
+
+  /** Stop the setup. What has been downloaded so far is kept. */
+  function cancelSetup() {
+    stopping = true;
+    for (const m of setup ?? []) if (progress[m.id] != null) void cancelDownload(m.id);
   }
 
   async function onPictures(id: string | null) {
@@ -40,16 +113,41 @@
     await refresh();
   }
 
-  let error = $state("");
-  const chat = $derived(models.filter((m) => m.type === "chat"));
-  const embed = $derived(models.filter((m) => m.type === "embed"));
-  const vision = $derived(models.filter((m) => m.type === "vision"));
 </script>
 
 <div class="models">
   {#if loading}
     <div class="muted">Loading…</div>
   {:else}
+    {#if setup || toSetUp.length}
+      {@const list = setup ?? toSetUp}
+      <div class="setup card">
+        <div class="model-main">
+          <div class="name">Recommended setup</div>
+          {#if setup}
+            <div class="meta">
+              {setupNow ? `Downloading ${setupNow.name}…` : "Starting…"}
+              {Math.round(setupProgress * 100)}%
+            </div>
+            <div class="progress"><div style="width:{setupProgress * 100}%"></div></div>
+          {:else}
+            <div class="meta">
+              {list.map((m) => m.name).join(" and ")}{bytesLeft(list) ? ` · ${formatBytes(bytesLeft(list))} to download` : ""}.
+              {list.length > 1 ? "Both are" : "It is"} switched on when {list.length > 1 ? "they arrive" : "it arrives"}.
+            </div>
+          {/if}
+        </div>
+        <div class="model-action">
+          {#if setup}
+            <button class="use off" onclick={cancelSetup} title="Stop. What has been downloaded is kept, and setup carries on from there next time.">Cancel</button>
+          {:else}
+            <button class="dl go" onclick={setUpRecommended}><Icon name="download" size={13} stroke={2.2} />Set up</button>
+          {/if}
+        </div>
+      </div>
+    {/if}
+    {#if error}<div class="hint error" role="alert">{error}</div>{/if}
+
     <div class="section-label">Chat model</div>
     {#each chat as m (m.id)}
       {@render row(m)}
@@ -72,13 +170,13 @@
           <div class="model-main">
             <div class="name">{m.name}</div>
             <div class="meta">{m.params} · {m.quant} · {formatBytes(m.sizeBytes)}</div>
-            {#if m.downloadProgress != null}
-              <div class="progress"><div style="width:{m.downloadProgress * 100}%"></div></div>
+            {#if progress[m.id] != null}
+              <div class="progress"><div style="width:{progress[m.id] * 100}%"></div></div>
             {/if}
           </div>
           <div class="model-action">
-            {#if m.downloadProgress != null}
-              <span class="pct">{Math.round(m.downloadProgress * 100)}%</span>
+            {#if progress[m.id] != null}
+              {@render downloading(m)}
             {:else if !m.installed}
               <button class="dl" onclick={() => onDownload(m)}><Icon name="download" size={13} stroke={2.2} />Download</button>
             {:else if m.selected}
@@ -90,7 +188,6 @@
           </div>
         </div>
       {/each}
-      {#if error}<div class="hint error">{error}</div>{/if}
     {/if}
   {/if}
 </div>
@@ -98,15 +195,15 @@
 {#snippet row(m: ModelInfo)}
   <div class="model card" class:selected={m.selected}>
     <div class="model-main">
-      <div class="name">{m.name}</div>
+      <div class="name">{m.name}{#if m.recommended}<span class="optional">recommended</span>{/if}</div>
       <div class="meta">{m.params} · {m.quant} · {formatBytes(m.sizeBytes)} · {m.ctx.toLocaleString()} ctx</div>
-      {#if m.downloadProgress != null}
-        <div class="progress"><div style="width:{m.downloadProgress * 100}%"></div></div>
+      {#if progress[m.id] != null}
+        <div class="progress"><div style="width:{progress[m.id] * 100}%"></div></div>
       {/if}
     </div>
     <div class="model-action">
-      {#if m.downloadProgress != null}
-        <span class="pct">{Math.round(m.downloadProgress * 100)}%</span>
+      {#if progress[m.id] != null}
+        {@render downloading(m)}
       {:else if !m.installed}
         <button class="dl" onclick={() => onDownload(m)}><Icon name="download" size={13} stroke={2.2} />Download</button>
       {:else if m.selected}
@@ -116,6 +213,13 @@
       {/if}
     </div>
   </div>
+{/snippet}
+
+{#snippet downloading(m: ModelInfo)}
+  <span class="pct">{Math.round(progress[m.id] * 100)}%</span>
+  <button class="stop-dl" onclick={() => cancelDownload(m.id)} aria-label="Stop downloading {m.name}" title="Stop this download. What has arrived is kept.">
+    <Icon name="x" size={12} stroke={2.4} />
+  </button>
 {/snippet}
 
 <style>
@@ -220,6 +324,34 @@
   .dl:active,
   .use:active {
     transform: scale(0.96);
+  }
+  .setup {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 11px 12px 11px 14px;
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  .dl.go {
+    background: var(--accent-grad);
+    color: white;
+  }
+  .name .optional {
+    font-weight: 500;
+    text-transform: uppercase;
+    vertical-align: 1px;
+  }
+  .stop-dl {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    color: var(--text-faint);
+  }
+  .stop-dl:hover {
+    color: var(--text);
+    background: var(--field-bg-hover);
   }
   .pct {
     font-size: 12px;
