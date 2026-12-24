@@ -45,6 +45,13 @@ to check the rest on other hardware and operating systems.
 - **Power changes were simulated.** Windows' power notification is registered and the
   switching logic is tested end to end with simulated readings, but the charger was not
   actually pulled, and no energy figure has been measured (that needs a run on battery).
+- **Indexing's recovery was tested with a stand-in, not a real crash.** A file is not stored
+  when the embedding model stops answering, files under a place that could not be scanned
+  are kept, and a folder whose run was cut short is queued again when the model is back.
+  The first two are unit-tested against a stand-in server and on the rule alone; nobody has
+  killed the real embedding server during a run, or unplugged a share. A folder on a drive
+  that is missing at launch is not picked up when the drive returns (only when the embedding
+  server next restarts, or on Rebuild).
 - **Chat history has only been tested with dozens of conversations**, not thousands; search
   is a plain scan of titles and messages, with no full-text index.
 - **Per-model engine choices are not implemented**: the plugged-in and battery choices apply
