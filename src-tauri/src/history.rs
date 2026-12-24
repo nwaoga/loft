@@ -346,6 +346,32 @@ impl History {
             .map_err(e)
     }
 
+    /// The last question is being asked again: forget it and its answer, so
+    /// that the new turn takes their place. Only when the conversation does
+    /// end with `question`; otherwise nothing is removed. Returns whether a
+    /// turn was dropped.
+    pub fn drop_last_turn(&mut self, conversation: &str, question: &str) -> Result<bool, String> {
+        let tx = self.conn.transaction().map_err(e)?;
+        let last: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT ordinal, content FROM messages WHERE conversation_id = ?1 AND role = 'user' ORDER BY ordinal DESC LIMIT 1",
+                [conversation],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(e)?;
+        let dropped = match last {
+            Some((ordinal, content)) if content == question => {
+                tx.execute("DELETE FROM messages WHERE conversation_id = ?1 AND ordinal >= ?2", params![conversation, ordinal])
+                    .map_err(e)?;
+                true
+            }
+            _ => false,
+        };
+        tx.commit().map_err(e)?;
+        Ok(dropped)
+    }
+
     /// A question was asked: save it, and open a `pending` row for the
     /// answer. Returns (question message id, answer message id).
     pub fn begin_turn(&mut self, conversation: &str, question: &str, model: Option<&str>, now: i64) -> Result<(String, String), String> {
@@ -613,6 +639,35 @@ mod tests {
         assert_eq!(by_id(&cut_off).status, Status::Interrupted);
         // The questions themselves were saved at once, all three.
         assert_eq!(h.conversation(&conversation).unwrap().unwrap().questions, 3);
+        drop(h);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_retried_question_replaces_its_turn() {
+        let path = temp_db("retry");
+        let mut h = History::open(&path).unwrap();
+        let c = h.create("When is the review?", 100).unwrap();
+        turn(&mut h, &c.id, "When is the review?", "In March.", &[source("plan.md", "h1")], 100);
+        turn(&mut h, &c.id, "And where?", "In the finance office.", &[source("plan.md", "h1")], 200);
+
+        // Not the last question: nothing is removed.
+        assert!(!h.drop_last_turn(&c.id, "When is the review?").unwrap());
+        assert_eq!(h.messages(&c.id).unwrap().len(), 4);
+        // The last one goes with its answer and that answer's sources.
+        assert!(h.drop_last_turn(&c.id, "And where?").unwrap());
+        let left = h.messages(&c.id).unwrap();
+        assert_eq!(left.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["When is the review?", "In March."]);
+        assert_eq!(h.conversation(&c.id).unwrap().unwrap().questions, 1);
+        let sources: i64 = h.conn.query_row("SELECT COUNT(*) FROM message_sources", [], |r| r.get(0)).unwrap();
+        assert_eq!(sources, 1);
+        // The new turn takes the place that was freed.
+        turn(&mut h, &c.id, "And where?", "Room 4.", &[], 300);
+        assert_eq!(h.messages(&c.id).unwrap().last().unwrap().content, "Room 4.");
+        assert_eq!(h.messages(&c.id).unwrap().len(), 4);
+        // An unknown conversation has nothing to drop.
+        assert!(!h.drop_last_turn("no-such-id", "And where?").unwrap());
+
         drop(h);
         let _ = std::fs::remove_file(&path);
     }

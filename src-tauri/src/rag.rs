@@ -33,6 +33,11 @@ pub const TOP_K: usize = 6;
 /// hold the answer. Nomic's floor applied to EmbeddingGemma threw away most
 /// answerable questions.
 pub const MIN_SCORE: f32 = 0.45;
+/// How many chunks to pull by keyword, next to the nearest by meaning: the
+/// ones holding a name, number or code from the question as written.
+const KEYWORD_K: usize = 3;
+/// Most words of a question looked up by keyword.
+const MAX_KEYWORD_TERMS: usize = 16;
 /// Hits this far below the best one are noise and are left out.
 pub const SCORE_MARGIN: f32 = 0.12;
 /// Bytes of chunk text allowed in the prompt (~4 full chunks). Keeps prompt
@@ -522,15 +527,91 @@ pub async fn retrieve(
     query_prefix: &str,
     question: &str,
 ) -> Result<Vec<Hit>, String> {
+    Ok(retrieve_k(store, embed_port, query_prefix, question, TOP_K).await?.0)
+}
+
+/// `retrieve`, for the `k` nearest chunks, and with them the chunks that hold
+/// one of the question's selective words (see `Store::keyword_search`).
+async fn retrieve_k(
+    store: &Arc<Mutex<Store>>,
+    embed_port: u16,
+    query_prefix: &str,
+    question: &str,
+    k: usize,
+) -> Result<(Vec<Hit>, Vec<Hit>), String> {
     let input = format!("{query_prefix}{}", truncate_chars(question, MAX_QUESTION_CHARS));
     let query = crate::embed::embed_one(embed_port, &input).await?;
     let store = store.lock().map_err(|_| "index is unavailable".to_string())?;
     match store.embedding_space()? {
-        Some((_, dim)) if dim == query.len() => store.search(&query, TOP_K),
+        Some((_, dim)) if dim == query.len() => Ok((
+            store.search(&query, k)?,
+            store.keyword_search(&keyword_terms(question), &query, KEYWORD_K)?,
+        )),
         // The index was built with another model and is about to be rebuilt.
         Some(_) => Err("The index is being rebuilt for the new embedding model. Try again when indexing finishes.".into()),
-        None => Ok(Vec::new()),
+        None => Ok((Vec::new(), Vec::new())),
     }
+}
+
+/// Words that say nothing about where an answer is. A short list is enough:
+/// any other common word is left out by how many chunks hold it.
+const STOPWORDS: &[&str] = &[
+    "a", "about", "all", "an", "and", "any", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did",
+    "do", "does", "for", "from", "had", "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "me", "more",
+    "my", "no", "not", "of", "on", "only", "or", "our", "say", "says", "should", "so", "tell", "than", "that", "the",
+    "their", "them", "then", "there", "these", "they", "this", "to", "us", "was", "we", "were", "what", "when",
+    "where", "which", "who", "whom", "whose", "why", "will", "with", "would", "you", "your",
+];
+
+/// The words and codes of a question worth looking up as written: lower
+/// case, without the punctuation around them, each once, stopwords left out.
+/// Punctuation inside stays ("inv-2024-0113", "o'brien").
+fn keyword_terms(question: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for word in truncate_chars(question, MAX_QUESTION_CHARS).split_whitespace() {
+        let term = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        // The possessive is not part of the name.
+        let term = term.strip_suffix("'s").or_else(|| term.strip_suffix("’s")).unwrap_or(&term).to_string();
+        if term.chars().count() < 2 || STOPWORDS.contains(&term.as_str()) || terms.contains(&term) {
+            continue;
+        }
+        terms.push(term);
+        if terms.len() == MAX_KEYWORD_TERMS {
+            break;
+        }
+    }
+    terms
+}
+
+/// Put the keyword hits among the hits chosen by meaning, within `budget`
+/// bytes of excerpts. The two lists are merged by rank (reciprocal rank
+/// fusion): a chunk on both comes first, then they take turns, the nearest
+/// by meaning leading. A keyword hit needs no minimum similarity: holding a
+/// word of the question that few chunks hold is its relevance.
+fn with_keyword_hits(by_meaning: Vec<Hit>, by_keyword: Vec<Hit>, budget: usize) -> Vec<Hit> {
+    if by_keyword.is_empty() {
+        return by_meaning;
+    }
+    let weight = |rank: usize| 1.0 / (60.0 + rank as f32);
+    let mut ranked: Vec<(f32, Hit)> = by_meaning.into_iter().enumerate().map(|(rank, hit)| (weight(rank), hit)).collect();
+    for (rank, hit) in by_keyword.into_iter().enumerate() {
+        match ranked.iter_mut().find(|(_, h)| h.chunk_id == hit.chunk_id) {
+            Some(both) => both.0 += weight(rank),
+            None => ranked.push((weight(rank), hit)),
+        }
+    }
+    // Stable: on a tie the hit by meaning stays ahead.
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    for (_, hit) in ranked {
+        if !out.is_empty() && used + hit.text.len() > budget {
+            break;
+        }
+        used += hit.text.len();
+        out.push(hit);
+    }
+    out
 }
 
 /// Choose which hits go into the prompt (and are shown as sources): nothing
@@ -1019,9 +1100,9 @@ pub async fn answer(
         });
     }
 
-    let hits = retrieve(store, ep.embed_port, &ep.query_prefix, &query).await?;
+    let (hits, keyword_hits) = retrieve_k(store, ep.embed_port, &ep.query_prefix, &query, TOP_K).await?;
     let top_score = hits.first().map(|h| h.score);
-    let context = select_context(hits, ep.min_score);
+    let context = with_keyword_hits(select_context(hits, ep.min_score), keyword_hits, CONTEXT_BUDGET);
     // Nothing relevant in the files. Say so, and what Loft is here for,
     // without calling the model, unless the user allows general-knowledge answers.
     let decline = decline_message(&ep.folders);
@@ -1163,6 +1244,43 @@ mod tests {
         // An unfinished line produces nothing until its newline arrives.
         assert!(p.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}").is_empty());
         assert_eq!(p.feed(b"\n"), vec![StreamEvent::Token("x".into())]);
+    }
+
+    #[test]
+    fn keyword_terms_keep_names_and_codes() {
+        assert_eq!(
+            keyword_terms("What is the delivery address for order INV-2024-0113?"),
+            ["delivery", "address", "order", "inv-2024-0113"]
+        );
+        assert_eq!(keyword_terms("Who is Zoë O'Brien's manager, and O'Brien’s deputy?"), ["zoë", "o'brien", "manager", "deputy"]);
+        assert_eq!(keyword_terms("\"Q3\" (v2.1) — £4,500.00 ... ???"), ["q3", "v2.1", "4,500.00"]);
+        assert!(keyword_terms("what is it about?").is_empty());
+        assert!(keyword_terms("").is_empty());
+        let long: String = (0..100).map(|i| format!("word{i} ")).collect();
+        assert_eq!(keyword_terms(&long).len(), MAX_KEYWORD_TERMS);
+    }
+
+    #[test]
+    fn keyword_hits_join_the_hits_by_meaning() {
+        let id = |chunk_id: i64, text: &str, score: f32| Hit { chunk_id, ..hit("/a.md", text, None, score) };
+        let texts = |hits: &[Hit]| hits.iter().map(|h| h.text.clone()).collect::<Vec<_>>();
+        let by_meaning = || vec![id(1, "m1", 0.8), id(2, "m2", 0.75), id(3, "m3", 0.7)];
+
+        // No keyword hits: nothing changes.
+        assert_eq!(texts(&with_keyword_hits(by_meaning(), Vec::new(), CONTEXT_BUDGET)), ["m1", "m2", "m3"]);
+        // They take turns, the hit by meaning first.
+        let merged = with_keyword_hits(by_meaning(), vec![id(8, "k1", 0.1), id(9, "k2", 0.2)], CONTEXT_BUDGET);
+        assert_eq!(texts(&merged), ["m1", "k1", "m2", "k2", "m3"]);
+        // A chunk found both ways comes first, once.
+        let merged = with_keyword_hits(by_meaning(), vec![id(3, "m3", 0.7), id(8, "k1", 0.1)], CONTEXT_BUDGET);
+        assert_eq!(texts(&merged), ["m3", "m1", "m2", "k1"]);
+        // A keyword hit is context when nothing is near enough by meaning.
+        assert_eq!(texts(&with_keyword_hits(Vec::new(), vec![id(8, "k1", 0.1)], CONTEXT_BUDGET)), ["k1"]);
+        // The budget still holds, and the first hit always goes in.
+        let big = "y".repeat(CONTEXT_BUDGET - 3);
+        let merged = with_keyword_hits(vec![id(1, &big, 0.8), id(2, "m2", 0.7)], vec![id(8, "k1", 0.1)], CONTEXT_BUDGET);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[1].text, "k1");
     }
 
     #[test]

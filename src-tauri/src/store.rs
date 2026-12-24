@@ -41,6 +41,18 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
     out
 }
 
+/// A query term is selective, and searched for by keyword, when at most one
+/// chunk in this many holds it...
+const KEYWORD_RARITY: i64 = 100;
+/// ...or this many chunks, in a small index.
+const KEYWORD_MIN_CHUNKS: i64 = 3;
+
+/// A term as an FTS5 string: matched as written, never read as query syntax.
+/// One with punctuation inside ("INV-2024-0113") matches its parts in a row.
+fn fts_quote(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', "\"\""))
+}
+
 #[derive(Debug, Clone)]
 pub struct FolderRow {
     pub id: i64,
@@ -122,6 +134,35 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_id);",
         )
         .map_err(e)?;
+
+        // Full-text index over the chunk text, for keyword search. It holds
+        // no text of its own (`content='chunks'`); triggers keep it in step,
+        // also when chunks go with their file (ON DELETE CASCADE).
+        let had_fts = conn
+            .query_row("SELECT 1 FROM sqlite_master WHERE name = 'fts_chunks'", [], |_| Ok(()))
+            .optional()
+            .map_err(e)?
+            .is_some();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
+                 text,
+                 content='chunks',
+                 content_rowid='id',
+                 tokenize='unicode61 remove_diacritics 2'
+             );
+             CREATE TRIGGER IF NOT EXISTS chunks_fts_insert AFTER INSERT ON chunks BEGIN
+                 INSERT INTO fts_chunks(rowid, text) VALUES (new.id, new.text);
+             END;
+             CREATE TRIGGER IF NOT EXISTS chunks_fts_delete AFTER DELETE ON chunks BEGIN
+                 INSERT INTO fts_chunks(fts_chunks, rowid, text) VALUES ('delete', old.id, old.text);
+             END;",
+        )
+        .map_err(e)?;
+        if !had_fts {
+            // An index from before keyword search: take in the chunks it has.
+            conn.execute("INSERT INTO fts_chunks(fts_chunks) VALUES ('rebuild')", [])
+                .map_err(e)?;
+        }
         Ok(Store { conn })
     }
 
@@ -510,6 +551,68 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(e)
     }
 
+    /// Chunks that contain one of the query's selective terms, best first
+    /// (BM25), at most `k`. `terms` are plain words or codes from the
+    /// question. Only a term found in few chunks counts: a word that is all
+    /// over the index says little about where the answer is, and search by
+    /// meaning covers those. Each hit's score is its real cosine similarity
+    /// to `query`, as for `search`.
+    pub fn keyword_search(&self, terms: &[String], query: &[f32], k: usize) -> Result<Vec<Hit>, String> {
+        if k == 0 || terms.is_empty() || !self.has_vec_table()? {
+            return Ok(Vec::new());
+        }
+        let most = (self.chunk_count()? as i64 / KEYWORD_RARITY).max(KEYWORD_MIN_CHUNKS);
+        let mut count = self
+            .conn
+            .prepare("SELECT COUNT(*) FROM fts_chunks WHERE fts_chunks MATCH ?1")
+            .map_err(e)?;
+        let mut selective = Vec::new();
+        for term in terms {
+            if !term.chars().any(char::is_alphanumeric) {
+                continue; // nothing to match: an empty phrase is an FTS5 error
+            }
+            let quoted = fts_quote(term);
+            let found: i64 = count.query_row([&quoted], |r| r.get(0)).map_err(e)?;
+            if found > 0 && found <= most {
+                selective.push(quoted);
+            }
+        }
+        if selective.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "WITH kw AS (
+                     SELECT rowid AS chunk_id, rank
+                       FROM fts_chunks
+                      WHERE fts_chunks MATCH ?1
+                      ORDER BY rank
+                      LIMIT ?3
+                 )
+                 SELECT c.id, c.text, c.page, fi.path, vec_distance_cosine(v.embedding, ?2)
+                   FROM kw
+                   JOIN chunks c ON c.id = kw.chunk_id
+                   JOIN files fi ON fi.id = c.file_id
+                   JOIN vec_chunks v ON v.chunk_id = kw.chunk_id
+                  ORDER BY kw.rank",
+            )
+            .map_err(e)?;
+        let rows = stmt
+            .query_map(params![selective.join(" OR "), f32_bytes(query), k as i64], |r| {
+                let distance: f64 = r.get(4)?;
+                Ok(Hit {
+                    chunk_id: r.get(0)?,
+                    text: r.get(1)?,
+                    page: r.get::<_, Option<i64>>(2)?.map(|p| p as u32),
+                    path: r.get(3)?,
+                    score: 1.0 - distance as f32,
+                })
+            })
+            .map_err(e)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e)
+    }
+
     pub fn chunk_count(&self) -> Result<u32, String> {
         self.conn
             .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get::<_, i64>(0))
@@ -703,6 +806,89 @@ mod tests {
 
         store.remove_folder(folder).unwrap();
         assert!(store.list_folders().unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn keyword_search_finds_exact_terms_and_follows_the_index() {
+        let path = temp_db("keyword");
+        let mut store = Store::open(&path).unwrap();
+        store.ensure_embedding_space("model-a", 2).unwrap();
+        let folder = store.add_folder("/docs").unwrap();
+        let terms = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+
+        // "order" is in every chunk; each code is in one.
+        let texts: Vec<String> = (0..8)
+            .map(|i| format!("order INV-2024-01{i:02} was shipped to customer {i}"))
+            .collect();
+        let chunks: Vec<ChunkInput> = texts.iter().map(|t| chunk(t)).collect();
+        let vectors: Vec<Vec<f32>> = (0..8).map(|i| if i == 5 { vec![0.0, 1.0] } else { vec![1.0, 0.0] }).collect();
+        store.replace_file(folder, "/docs/orders.csv", &rec("h1"), "text", &chunks, &vectors).unwrap();
+        store
+            .replace_file(folder, "/docs/people.md", &rec("h2"), "text", &[chunk("Zoë O'Brien signs off refunds")], &[vec![1.0, 0.0]])
+            .unwrap();
+
+        // An exact code is found whatever its vector says, with its real
+        // similarity to the question as the score.
+        let hits = store.keyword_search(&terms(&["order", "inv-2024-0105"]), &[1.0, 0.0], 3).unwrap();
+        assert_eq!(hits.len(), 1, "the common word alone brings nothing");
+        assert!(hits[0].text.contains("INV-2024-0105"));
+        assert_eq!(hits[0].path, "/docs/orders.csv");
+        assert!(hits[0].score.abs() < 0.01, "orthogonal to the question: {}", hits[0].score);
+        // A part of a code is not the code.
+        assert!(store.keyword_search(&terms(&["inv-2024-0199"]), &[1.0, 0.0], 3).unwrap().is_empty());
+        // Words everywhere, words nowhere and query syntax find nothing.
+        assert!(store.keyword_search(&terms(&["order", "shipped"]), &[1.0, 0.0], 3).unwrap().is_empty());
+        assert!(store.keyword_search(&terms(&["unicorn", "a\" OR order", "NEAR(", "*"]), &[1.0, 0.0], 3).unwrap().is_empty());
+        assert!(store.keyword_search(&[], &[1.0, 0.0], 3).unwrap().is_empty());
+        // Names match without their accents or capitals, and across punctuation.
+        for name in ["zoe", "o'brien"] {
+            let hits = store.keyword_search(&terms(&[name]), &[1.0, 0.0], 3).unwrap();
+            assert_eq!(hits.len(), 1, "{name}");
+            assert!(hits[0].score > 0.99);
+        }
+
+        // Replaced and deleted files leave the keyword index too.
+        store
+            .replace_file(folder, "/docs/people.md", &rec("h3"), "text", &[chunk("Amara signs off refunds")], &[vec![1.0, 0.0]])
+            .unwrap();
+        assert!(store.keyword_search(&terms(&["zoe"]), &[1.0, 0.0], 3).unwrap().is_empty());
+        assert_eq!(store.keyword_search(&terms(&["amara"]), &[1.0, 0.0], 3).unwrap().len(), 1);
+        store.delete_file(folder, "/docs/orders.csv").unwrap();
+        assert!(store.keyword_search(&terms(&["inv-2024-0105"]), &[1.0, 0.0], 3).unwrap().is_empty());
+        store.delete_folder_index(folder).unwrap();
+        assert!(store.keyword_search(&terms(&["amara"]), &[1.0, 0.0], 3).unwrap().is_empty());
+        let left: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM fts_chunks WHERE fts_chunks MATCH 'refunds OR order'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_index_from_before_keyword_search_is_taken_in() {
+        let path = temp_db("fts-upgrade");
+        let mut store = Store::open(&path).unwrap();
+        store.ensure_embedding_space("model-a", 2).unwrap();
+        let folder = store.add_folder("/docs").unwrap();
+        store
+            .replace_file(folder, "/docs/a.md", &rec("h"), "text", &[chunk("purchase order PO-77451")], &[vec![1.0, 0.0]])
+            .unwrap();
+        // As an older Loft left it: chunks, but no full-text index.
+        store
+            .conn
+            .execute_batch("DROP TRIGGER chunks_fts_insert; DROP TRIGGER chunks_fts_delete; DROP TABLE fts_chunks;")
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let hits = store.keyword_search(&["po-77451".to_string()], &[1.0, 0.0], 3).unwrap();
+        assert_eq!(hits.len(), 1);
 
         drop(store);
         let _ = std::fs::remove_file(&path);

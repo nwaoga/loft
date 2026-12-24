@@ -48,11 +48,11 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let mockModels: ModelInfo[] = [
-  { id: "qwen2.5-3b-instruct-q4", name: "Qwen2.5 3B Instruct", type: "chat", params: "3B", quant: "Q4_K_M", sizeBytes: 2_020_000_000, ctx: 32768, installed: true, selected: true, downloadProgress: null },
+  { id: "qwen2.5-3b-instruct-q4", name: "Qwen2.5 3B Instruct", type: "chat", params: "3B", quant: "Q4_K_M", sizeBytes: 2_020_000_000, ctx: 32768, installed: true, selected: true, recommended: true, downloadProgress: null },
   { id: "llama-3.2-3b-instruct-q4", name: "Llama 3.2 3B Instruct", type: "chat", params: "3B", quant: "Q4_K_M", sizeBytes: 2_020_000_000, ctx: 131072, installed: false, selected: false, downloadProgress: null },
   { id: "gemma-3-4b-it-q4", name: "Gemma 3 4B Instruct", type: "chat", params: "4B", quant: "Q4_K_M", sizeBytes: 2_490_000_000, ctx: 8192, installed: false, selected: false, downloadProgress: null },
   { id: "phi-3.5-mini-q4", name: "Phi 3.5 Mini", type: "chat", params: "3.8B", quant: "Q4_K_M", sizeBytes: 2_200_000_000, ctx: 131072, installed: false, selected: false, downloadProgress: null },
-  { id: "nomic-embed-text-v1.5", name: "Nomic Embed Text v1.5", type: "embed", params: "137M", quant: "F16", sizeBytes: 274_000_000, ctx: 8192, installed: true, selected: true, downloadProgress: null },
+  { id: "nomic-embed-text-v1.5", name: "Nomic Embed Text v1.5", type: "embed", params: "137M", quant: "F16", sizeBytes: 274_000_000, ctx: 8192, installed: true, selected: true, recommended: true, downloadProgress: null },
   { id: "bge-m3", name: "BGE-M3 (multilingual)", type: "embed", params: "567M", quant: "F16", sizeBytes: 1_130_000_000, ctx: 8192, installed: false, selected: false, downloadProgress: null },
   { id: "embeddinggemma-300m", name: "EmbeddingGemma 300M", type: "embed", params: "300M", quant: "Q8_0", sizeBytes: 320_000_000, ctx: 2048, installed: false, selected: false, downloadProgress: null },
   {
@@ -691,13 +691,38 @@ export async function downloadModel(
   // Mock: animate a download
   const m = mockModels.find((x) => x.id === id);
   if (!m) return;
+  mockCancelled.delete(id);
   for (let p = 0; p <= 1.0001; p += 0.08) {
+    if (mockCancelled.delete(id)) {
+      m.downloadProgress = null;
+      throw DOWNLOAD_CANCELLED;
+    }
     m.downloadProgress = Math.min(p, 1);
     onProgress?.(m.downloadProgress);
     await sleep(120);
   }
   m.downloadProgress = null;
   m.installed = true;
+}
+
+/** What `downloadModel` fails with when the download was stopped on request. */
+export const DOWNLOAD_CANCELLED = "The download was cancelled.";
+const mockCancelled = new Set<string>();
+
+/**
+ * Stop a model download that is under way: its `downloadModel` then fails
+ * with `DOWNLOAD_CANCELLED`. What has arrived is kept, and downloading the
+ * model again carries on from there.
+ */
+export async function cancelDownload(id: string): Promise<void> {
+  if (isTauri()) return invoke<void>("cancel_download", { id });
+  mockCancelled.add(id);
+}
+
+// Preview only: "?fresh" in the address shows Loft as it is before any model
+// has been downloaded.
+if (!isTauri() && new URLSearchParams(globalThis.location?.search ?? "").has("fresh")) {
+  mockModels = mockModels.map((m) => ({ ...m, installed: false, selected: false }));
 }
 
 export async function selectModel(id: string): Promise<void> {
@@ -822,6 +847,9 @@ export async function ask(
     conversation: string | null;
     /** Keep the turn in the chat history. */
     save: boolean;
+    /** The question is the conversation's last one, asked again: its saved
+     *  turn is replaced, not added to. */
+    retry?: boolean;
     /** The question has been stored: here is its conversation. */
     onSaved?: (conversation: Conversation) => void;
   },
@@ -851,6 +879,7 @@ export async function ask(
         request,
         conversation: saving?.conversation ?? null,
         save: saving?.save ?? false,
+        retry: saving?.retry ?? false,
       });
       return { answer, ...done };
     } finally {
@@ -861,6 +890,13 @@ export async function ask(
   }
   // Mock: sources first, then a streamed answer.
   mockAskStopped = false;
+  if (saving?.retry) {
+    const kept = mockChats.find((c) => c.conversation.id === saving.conversation);
+    if (kept && kept.messages[kept.messages.length - 2]?.content === question) {
+      kept.messages.splice(-2);
+      kept.conversation.questions -= 1;
+    }
+  }
   const mockSaved = saving?.save || saving?.conversation ? mockBeginTurn(saving?.conversation ?? null, question) : null;
   if (mockSaved) saving?.onSaved?.(plain(mockSaved.conversation));
   await sleep(350);
@@ -878,7 +914,8 @@ export async function ask(
     options.length === "concise"
       ? "Two local llama.cpp servers: chat and embeddings."
       : options.length === "detailed"
-        ? `${demo} In detail: the chat server writes the answer from the excerpts it is given, while the embedding server turns text into vectors, both when a folder is indexed and when a question is asked.`
+        ? // Markdown, as a model writes it, so the preview shows it rendered.
+          `${demo}\n\n## In detail\n\n1. The **chat server** writes the answer from the excerpts it is given.\n2. The *embedding server* turns text into vectors:\n   - when a folder is indexed\n   - when a question is asked\n\n| Server | Port |\n|---|--:|\n| chat | 8080 |\n| embeddings | 8081 |\n\n\`\`\`sh\nllama-server --embedding -m nomic.gguf\n\`\`\`\n\n> Unchanged files are skipped, by their \`blake3\` hash.`
         : demo;
   for (const word of demoText.split(" ")) {
     if (mockAskStopped) break;

@@ -54,7 +54,7 @@ npm run tauri dev
 
 The notch UI on its own, with mock data and no Rust: `npm run dev` → http://localhost:1420.
 
-In the app: **Settings** (the gear) → download and select a chat model and an embedding model → **Folders** → add a folder → **Ask**. Ctrl/Cmd+Shift+Space summons the notch. [`sample-docs/`](sample-docs/) is a small folder for trying this. Its `scans/` hold a picture and a scanned PDF, to try OCR on Windows.
+In the app: **Settings** (the gear) → **Set up** under "Recommended setup" (or download and select a chat model and an embedding model yourself) → **Folders** → add a folder → **Ask**. Ctrl/Cmd+Shift+Space summons the notch. [`sample-docs/`](sample-docs/) is a small folder for trying this. Its `scans/` hold a picture and a scanned PDF, to try OCR on Windows.
 
 These builds are unsigned. macOS and Windows may warn you the first time. The app is not damaged. See [First open](docs/first-open.md). Installers and the per-platform steps are in [Building](docs/building.md).
 
@@ -98,7 +98,7 @@ The reply leads. Under it, an "N sources" drawer holds the excerpts it was writt
   <img src="docs/screenshots/answer.png" width="640" alt="An answer with the sources drawer open, each excerpt named with its file" />
 </p>
 
-- The question is embedded, the 6 nearest chunks are fetched, and chunks well below the best match are dropped. What remains (up to about 6 KB) goes into the prompt.
+- The question is embedded and the 6 nearest chunks are fetched, along with up to 3 chunks that hold a name, number or code from the question as written. Chunks well below the best match are dropped. What remains (up to about 6 KB) goes into the prompt.
 - A PDF opens at the cited page when the default PDF app is a browser (Edge, Chrome, Firefox…), Acrobat, or SumatraPDF on Windows. Otherwise it just opens.
 - Small models are not asked for citation numbers in the prose. They get them wrong. The drawer is the citation.
 

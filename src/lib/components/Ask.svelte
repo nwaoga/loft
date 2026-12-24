@@ -4,6 +4,7 @@
   import { ui, drop, type Tab } from "../state.svelte";
   import type { AskStats, Conversation, MessageStatus, SavedMessage, Source } from "../types";
   import { fileTag } from "../format";
+  import { renderMarkdown } from "../markdown";
   import { chatOptions, answerOptions, chatOptionsChanged } from "../chat-options.svelte";
   import Icon from "./Icon.svelte";
   import ChatOptions from "./ChatOptions.svelte";
@@ -191,8 +192,14 @@
   const busy = $derived(ui.asking);
   const lastTurn = $derived(turns[turns.length - 1]);
 
-  async function submit() {
-    const q = question.trim();
+  /**
+   * Ask what is in the question box, or `text` instead (the box is then left
+   * as it is). With `again`, `text` is the last question asked once more:
+   * `retry` has taken its turn off the screen, and the saved copy of that
+   * turn is replaced too.
+   */
+  async function submit(text?: string, again = false) {
+    const q = (text ?? question).trim();
     if (!q || busy) return;
     drop.note = null; // asking a question clears the last drop note
     // Turns that never got an answer (stopped at once, failed) are not context;
@@ -205,7 +212,7 @@
     // The answer belongs to the conversation that is on screen now. If that
     // is replaced before it ends (New chat), it must not follow.
     const mine = chatSession;
-    question = "";
+    if (text === undefined) question = "";
     openError = "";
     stick = true;
     ui.asking = true;
@@ -228,6 +235,7 @@
         {
           conversation: conversation?.id ?? null,
           save: saving,
+          retry: again,
           // The question is stored before the answer starts: from here on
           // this is a saved conversation with a name.
           onSaved: (saved) => {
@@ -251,6 +259,46 @@
       writing = false;
       ui.asking = false;
     }
+  }
+
+  /**
+   * Ask the last question again, for another answer in place of the one
+   * shown. That answer is not sent along as context, so the new one is not
+   * written from it.
+   */
+  async function retry() {
+    if (busy || !lastTurn) return;
+    const q = lastTurn.question;
+    turns.pop();
+    await submit(q, true);
+  }
+
+  /** The turn whose answer was just copied, for a moment. */
+  let copied = $state<number | null>(null);
+
+  /** Copy an answer as the model wrote it (Markdown and all). */
+  async function copyAnswer(t: TurnView) {
+    try {
+      await navigator.clipboard.writeText(t.answer);
+    } catch {
+      // No clipboard access for the page: the old way, through a selection.
+      const box = document.createElement("textarea");
+      box.value = t.answer;
+      box.style.position = "fixed";
+      box.style.opacity = "0";
+      document.body.appendChild(box);
+      box.select();
+      const done = document.execCommand("copy");
+      box.remove();
+      if (!done) {
+        openError = "The answer could not be copied.";
+        return;
+      }
+    }
+    copied = t.id;
+    setTimeout(() => {
+      if (copied === t.id) copied = null;
+    }, 1600);
   }
 
   /** Start over. The conversation left behind stays in the chat history. */
@@ -412,7 +460,7 @@
       <div class="examples">
         <div class="section-label">Try asking</div>
         {#each examples as ex}
-          <button class="card" disabled={!ready} onclick={() => { question = ex; submit(); }}>
+          <button class="card" disabled={!ready} onclick={() => submit(ex)}>
             <span class="ex-icon"><Icon name="search" size={13} /></span>
             <span class="ex-text">{ex}</span>
             <span class="ex-go"><Icon name="arrow-right" size={14} /></span>
@@ -432,7 +480,9 @@
           <div class="answer">
             {#if last && waiting}<p class="waiting">{waiting}</p>{/if}
             {#if t.answer}
-              <p>{t.answer}{#if last && busy}<span class="caret"></span>{/if}</p>
+              <!-- The answer's Markdown, shown as text: renderMarkdown escapes
+                   everything the model wrote before it adds a tag. -->
+              <div class="md">{@html renderMarkdown(t.answer, last && busy)}</div>
             {:else if !(last && busy)}
               <p class="stopped">{t.status === "interrupted" ? "Loft was closed before an answer was written." : "Stopped before an answer."}</p>
             {/if}
@@ -445,6 +495,29 @@
           </div>
         {/if}
         {#if t.saveNote}<p class="turn-note warn">{t.saveNote}</p>{/if}
+
+        {#if !(last && busy) && ((t.answer && !t.error) || last)}
+          <div class="turn-actions">
+            {#if t.answer && !t.error}
+              <button class="turn-act" onclick={() => copyAnswer(t)} title="Copy this answer" aria-label="Copy this answer">
+                <Icon name={copied === t.id ? "check" : "copy"} size={13} />
+                <span>{copied === t.id ? "Copied" : "Copy"}</span>
+              </button>
+            {/if}
+            {#if last}
+              <button
+                class="turn-act"
+                onclick={retry}
+                disabled={!ready}
+                title="Ask this question again. The new answer replaces this one."
+                aria-label="Ask this question again"
+              >
+                <Icon name="refresh" size={13} />
+                <span>Retry</span>
+              </button>
+            {/if}
+          </div>
+        {/if}
 
         {#if t.sources.length && chatOptions.showCitations}
           {@const isOpen = sourcesOpen(t, last)}
@@ -535,7 +608,7 @@
           <Icon name="stop" size={13} />
         </button>
       {:else}
-        <button class="send" onclick={submit} disabled={!ready || !question.trim()} aria-label="Ask" title="Ask (Enter)">
+        <button class="send" onclick={() => submit()} disabled={!ready || !question.trim()} aria-label="Ask" title="Ask (Enter)">
           <Icon name="arrow-up" size={16} stroke={2.4} />
         </button>
       {/if}
@@ -972,6 +1045,168 @@
     user-select: text;
     padding: 0 2px;
   }
+  /* A rendered answer. Its elements come from renderMarkdown, not from this
+     component, hence :global. */
+  .md {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    min-width: 0;
+    padding: 0 2px;
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--text);
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+  .md :global(*) {
+    user-select: text;
+  }
+  .md :global(p) {
+    white-space: normal;
+    padding: 0;
+  }
+  .md :global(h1),
+  .md :global(h2),
+  .md :global(h3),
+  .md :global(h4),
+  .md :global(h5),
+  .md :global(h6) {
+    margin-top: 4px;
+    font-size: 14.5px;
+    font-weight: 650;
+    line-height: 1.4;
+  }
+  .md :global(h1) {
+    font-size: 16.5px;
+  }
+  .md :global(h2) {
+    font-size: 15.5px;
+  }
+  .md :global(strong) {
+    font-weight: 650;
+  }
+  .md :global(ul),
+  .md :global(ol) {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding-left: 22px;
+  }
+  .md :global(li > ul),
+  .md :global(li > ol) {
+    margin-top: 3px;
+  }
+  .md :global(li::marker) {
+    color: var(--text-faint);
+  }
+  .md :global(code) {
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--field-bg-hover);
+    font-family: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+    font-size: 12.5px;
+  }
+  .md :global(pre) {
+    position: relative;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--notch-border);
+    background: var(--field-bg);
+    overflow-x: auto;
+  }
+  .md :global(pre code) {
+    padding: 0;
+    background: none;
+    line-height: 1.5;
+    white-space: pre;
+    overflow-wrap: normal;
+  }
+  .md :global(.md-lang) {
+    display: block;
+    margin-bottom: 4px;
+    font-size: 10.5px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+    user-select: none;
+  }
+  .md :global(blockquote) {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-left: 11px;
+    border-left: 2px solid var(--border-strong);
+    color: var(--text-dim);
+  }
+  .md :global(hr) {
+    border: 0;
+    border-top: 1px solid var(--notch-border);
+  }
+  .md :global(.md-table) {
+    overflow-x: auto;
+  }
+  .md :global(table) {
+    border-collapse: collapse;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .md :global(th),
+  .md :global(td) {
+    padding: 4px 10px;
+    border-bottom: 1px solid var(--notch-border);
+    text-align: left;
+    vertical-align: top;
+  }
+  .md :global(th) {
+    font-weight: 650;
+    border-bottom-color: var(--border-strong);
+  }
+  .md :global(.md-link) {
+    text-decoration: underline;
+    text-decoration-color: var(--text-faint);
+    text-underline-offset: 2px;
+    cursor: help;
+  }
+  .turn:not(.last) .md {
+    color: var(--text-dim);
+  }
+  .md :global(.caret) {
+    display: inline-block;
+    width: 7px;
+    height: 15px;
+    margin-left: 3px;
+    background: var(--accent);
+    border-radius: 2px;
+    transform: translateY(2px);
+    animation: blink 1s steps(2) infinite;
+  }
+
+  /* Under an answer: copy it, ask again. Quiet until wanted. */
+  .turn-actions {
+    display: flex;
+    gap: 2px;
+    margin: -2px 0 0 -4px;
+  }
+  .turn-act {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 7px;
+    border-radius: 7px;
+    font-size: 11.5px;
+    color: var(--text-faint);
+    transition:
+      background 0.14s ease,
+      color 0.14s ease;
+  }
+  .turn-act:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--field-bg-hover);
+  }
+  .turn-act:disabled {
+    opacity: 0.5;
+  }
   .answer .waiting {
     width: fit-content;
     color: transparent;
@@ -990,16 +1225,6 @@
   }
   @keyframes shimmer {
     to { background-position: -50% 0; }
-  }
-  .caret {
-    display: inline-block;
-    width: 7px;
-    height: 15px;
-    margin-left: 3px;
-    background: var(--accent);
-    border-radius: 2px;
-    transform: translateY(2px);
-    animation: blink 1s steps(2) infinite;
   }
   @keyframes blink {
     50% { opacity: 0; }

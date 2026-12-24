@@ -13,6 +13,8 @@ export interface ModelInfo {
   ctx: number;
   installed: boolean;
   selected: boolean;
+  /** The catalog's pick for its type: what "recommended setup" installs. */
+  recommended?: boolean;
   /** 0..1 while downloading, else null */
   downloadProgress: number | null;
 }

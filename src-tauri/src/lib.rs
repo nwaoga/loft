@@ -56,6 +56,8 @@ struct ModelInfo {
     ctx: u32,
     installed: bool,
     selected: bool,
+    /// The catalog's pick for its type: what "recommended setup" installs.
+    recommended: bool,
     download_progress: Option<f32>,
 }
 
@@ -116,6 +118,9 @@ struct CatalogEntry {
     mmproj_url: String,
     #[serde(default)]
     mmproj_sha256: String,
+    /// The model a new user is offered for its type.
+    #[serde(default)]
+    recommended: bool,
 }
 
 fn load_catalog() -> Vec<CatalogEntry> {
@@ -202,6 +207,8 @@ struct AppState {
     catalog: Vec<CatalogEntry>,
     selection: Mutex<Selection>,
     downloading: Mutex<HashSet<String>>,
+    /// Downloads the user has asked to stop; each one notices at its next piece.
+    download_cancelled: Mutex<HashSet<String>>,
     /// Vector store (loft.db), shared with indexing jobs.
     store: Arc<Mutex<store::Store>>,
     /// Indexing jobs, progress and file watchers.
@@ -331,6 +338,7 @@ fn list_models(state: State<AppState>) -> Vec<ModelInfo> {
                 ctx: e.ctx,
                 installed: state.is_installed(e),
                 selected,
+                recommended: e.recommended,
                 download_progress: None,
             }
         })
@@ -741,6 +749,8 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
         if !dl.insert(id.clone()) {
             return Err("already downloading".into());
         }
+        // A cancel left over from an earlier download is not for this one.
+        state.download_cancelled.lock().unwrap().remove(&id);
     }
 
     let result = async {
@@ -757,6 +767,9 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
             }
             let sha_opt = if sha.is_empty() { None } else { Some(sha.as_str()) };
             models::download_model_file(url, dest, sha_opt, |downloaded, total| {
+                if app_e.state::<AppState>().download_cancelled.lock().unwrap().contains(&id_e) {
+                    return false;
+                }
                 // Progress is over all of the model's files together.
                 let (downloaded, total) = if several {
                     (done_before + downloaded, catalog_size.max(done_before + total))
@@ -781,6 +794,7 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
                         },
                     );
                 }
+                true
             })
             .await?;
             done_before += size(dest);
@@ -793,6 +807,7 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
     {
         let state = app.state::<AppState>();
         state.downloading.lock().unwrap().remove(&id);
+        state.download_cancelled.lock().unwrap().remove(&id);
     }
 
     match &result {
@@ -815,6 +830,16 @@ async fn download_model(app: AppHandle, id: String) -> Result<(), String> {
         }
     }
     result
+}
+
+/// Stop a model download that is under way. What has arrived is kept, so
+/// downloading it again carries on from there. `download_model` then ends
+/// with `models::CANCELLED`.
+#[tauri::command]
+fn cancel_download(state: State<AppState>, id: String) {
+    if state.downloading.lock().unwrap().contains(&id) {
+        state.download_cancelled.lock().unwrap().insert(id);
+    }
 }
 
 /// Port of the `kind` server, if it is up and its model has loaded.
@@ -869,11 +894,23 @@ struct AskSaved<'a> {
 /// Save a question that is about to be answered: in `conversation`, or in a
 /// new one named after it. Returns the conversation and the id of the
 /// (pending) answer.
-fn begin_saved_turn(state: &AppState, conversation: Option<&str>, question: &str, model: Option<&str>) -> Result<(history::Conversation, String), String> {
+fn begin_saved_turn(
+    state: &AppState,
+    conversation: Option<&str>,
+    question: &str,
+    model: Option<&str>,
+    retry: bool,
+) -> Result<(history::Conversation, String), String> {
     let now = history::now_ms();
     let mut chats = state.history.lock().map_err(|_| "the chat history is unavailable".to_string())?;
     let conversation = match conversation {
-        Some(id) => chats.conversation(id)?.ok_or_else(|| "that conversation no longer exists".to_string())?,
+        Some(id) => {
+            // Asked again: the new turn replaces the saved one.
+            if retry {
+                chats.drop_last_turn(id, question)?;
+            }
+            chats.conversation(id)?.ok_or_else(|| "that conversation no longer exists".to_string())?
+        }
         None => chats.create(question, now)?,
     };
     let (_, answer_id) = chats.begin_turn(&conversation.id, question, model, now)?;
@@ -903,7 +940,8 @@ fn source_record(state: &AppState, source: &rag::Source) -> history::SourceRecor
 ///
 /// With `save` (or an existing `conversation`), the question is saved in the
 /// chat history at once and the answer when it ends, marked as complete,
-/// stopped or failed.
+/// stopped or failed. With `retry`, the question is the conversation's last
+/// one asked again, and its saved turn is replaced.
 ///
 /// Emits `ask:saved` once the question is stored, `ask:sources` once
 /// retrieval is done and `ask:token` for each piece of the streamed answer;
@@ -917,6 +955,7 @@ async fn ask(
     request: Option<String>,
     conversation: Option<String>,
     save: Option<bool>,
+    retry: Option<bool>,
 ) -> Result<AskDone, String> {
     let history = history.unwrap_or_default();
     let options = options.unwrap_or_default();
@@ -983,7 +1022,7 @@ async fn ask(
     let mut save_error: Option<String> = None;
     let mut saved: Option<(history::Conversation, String)> = None;
     if save.unwrap_or(false) || conversation.is_some() {
-        match begin_saved_turn(&app.state::<AppState>(), conversation.as_deref(), &question, model.as_deref()) {
+        match begin_saved_turn(&app.state::<AppState>(), conversation.as_deref(), &question, model.as_deref(), retry.unwrap_or(false)) {
             Ok((conversation, answer_id)) => {
                 let _ = app.emit(
                     "ask:saved",
@@ -1849,6 +1888,7 @@ pub fn run() {
                 catalog,
                 selection: Mutex::new(selection),
                 downloading: Mutex::new(HashSet::new()),
+                download_cancelled: Mutex::new(HashSet::new()),
                 store: Arc::new(Mutex::new(store)),
                 index,
                 ask_gen: Arc::new(AtomicU64::new(0)),
@@ -1965,6 +2005,7 @@ pub fn run() {
             get_usage,
             install_engine,
             cancel_engine_install,
+            cancel_download,
             remove_engine,
             try_engine,
             run_benchmark,

@@ -8,13 +8,18 @@
 use std::io::Read;
 use std::path::Path;
 
+/// What a download that was stopped on request ends with.
+pub const CANCELLED: &str = "The download was cancelled.";
+
 /// Download `url` to `dest`, reporting (downloaded, total) bytes via `on_progress`.
 /// Resumes from a partial `<dest>.part` when the server supports range requests.
+/// `on_progress` answers whether to go on: `false` stops the download with
+/// `CANCELLED`, keeping what has arrived so that a later one can resume.
 pub async fn download_model_file(
     url: &str,
     dest: &Path,
     expected_sha256: Option<&str>,
-    mut on_progress: impl FnMut(u64, u64),
+    mut on_progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<(), String> {
     let part = dest.with_extension("part");
 
@@ -56,12 +61,17 @@ pub async fn download_model_file(
     };
 
     let mut downloaded = if resumed { existing } else { 0 };
-    on_progress(downloaded, total);
+    if !on_progress(downloaded, total) {
+        return Err(CANCELLED.into());
+    }
 
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         file.write_all(&chunk).map_err(|e| e.to_string())?;
         downloaded += chunk.len() as u64;
-        on_progress(downloaded, total);
+        if !on_progress(downloaded, total) {
+            let _ = file.flush();
+            return Err(CANCELLED.into());
+        }
     }
     file.flush().map_err(|e| e.to_string())?;
     drop(file);
@@ -171,7 +181,7 @@ mod tests {
         let dest = dir.join("model.gguf");
 
         let wrong = "0".repeat(64);
-        let err = download_model_file(&url, &dest, Some(&wrong), |_, _| {})
+        let err = download_model_file(&url, &dest, Some(&wrong), |_, _| true)
             .await
             .unwrap_err();
         assert!(err.contains("checksum"), "{err}");
@@ -183,10 +193,16 @@ mod tests {
         let copy = dir.join("copy.bin");
         std::fs::write(&copy, body).unwrap();
         let right = sha256_file(&copy).unwrap().to_uppercase(); // case-insensitive match
-        download_model_file(&url, &dest, Some(&right), |_, _| {})
+        download_model_file(&url, &dest, Some(&right), |_, _| true)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), body);
+
+        // A cancelled download installs nothing, and says it was cancelled.
+        let other = dir.join("other.gguf");
+        let err = download_model_file(&url, &other, Some(&right), |_, _| false).await.unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert!(!other.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -239,6 +255,7 @@ mod tests {
                 last = pct;
                 eprintln!("  {:.0}%  ({} / {} bytes)", pct * 100.0, d, t);
             }
+            true
         })
         .await
         .expect("download qwen");
