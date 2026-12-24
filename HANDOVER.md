@@ -90,6 +90,47 @@ Smaller changes that came out of testing, worth knowing about:
   not been produced either; the rule is tested on its own. Whether dense text exceeds the
   embedding server's 512-token batch is still an open question (index a dense CSV and look
   for "input is too large" in the engine log).
+- Added 24 December 2026, branch `keyword-search-markdown-setup`: three features, none of
+  them run in the app with a model yet.
+  - **Keyword search.** An FTS5 index (`fts_chunks`) over chunk text sits beside the vectors,
+    kept in step by triggers; an index from an older build is taken in when the database is
+    first opened (no re-indexing). Next to the 6 nearest chunks, up to 3 chunks holding one
+    of the question's selective words (held by at most 1 chunk in 100, or 3 chunks in a
+    small index) are fetched and merged in by rank. They need no minimum similarity. Main
+    files: `src-tauri/src/store.rs` (`keyword_search`), `src-tauri/src/rag.rs`
+    (`keyword_terms`, `with_keyword_hits`). Tests: `store::tests::keyword_search_*`,
+    `store::tests::an_index_from_before_keyword_search_is_taken_in`, `rag::tests::keyword_*`.
+    **Not verified:** any real folder. Worth checking: a question naming an order number,
+    code or surname that only one file holds now cites that file; an off-topic question is
+    still declined at once (one that shares a rare word with a file now goes to the chat
+    model, which should decline); a keyword source can show a low percentage beside the
+    usual ones; opening an existing large index for the first time does not stall at launch
+    (the one-time full-text build has not been timed). The 1-in-100 rule and the 3-hit limit
+    are first guesses.
+  - **Markdown answers, Copy and Retry.** Answers are rendered by `src/lib/markdown.ts`
+    (no dependency; everything the model wrote is escaped before a tag is added; links are
+    text with the address as a tooltip, not clickable). Copy copies the answer's Markdown.
+    Retry, on the last turn, asks the question again and replaces the answer on screen and
+    the saved turn (`history::drop_last_turn`, the `ask` command's `retry`). Tests:
+    `history::tests::a_retried_question_replaces_its_turn`; the renderer was checked with a
+    throwaway script, which is not in the repository. **Not verified:** real model output
+    (tables, nested lists, half-written Markdown while streaming); Copy inside the real
+    webview on each system (it falls back to `execCommand` when the clipboard API is
+    refused); Retry on a saved conversation, then reopening it from the history to see one
+    turn, not two.
+  - **Recommended setup and cancelling downloads.** While chat or embedding has no model in
+    use, Settings shows a card whose one button downloads and selects the catalog's
+    `recommended` model for each missing kind; a kind that has a model is left alone. Any
+    model download can be stopped (`cancel_download`); what has arrived is kept and the next
+    download resumes from it. A failed download is now shown. Main files:
+    `src/lib/components/Models.svelte`, `src-tauri/src/models.rs`, `src-tauri/src/lib.rs`.
+    Test: `models::tests::checksum_gates_installation` (cancel installs nothing). In the
+    browser preview, `?fresh` in the address shows the first-run state. **Not verified:** a
+    real download. Worth checking on a clean profile: Set up to the end (both models Active,
+    servers start); Cancel part-way, then Set up again resumes instead of starting over; a
+    cancel on a stalled connection only takes effect when data next arrives.
+  - "Tell me more" (the unmerged `follow-up-it` branch) is not on this branch. If it is
+    merged later, its 10-excerpt search needs the keyword hits added.
 
 ## 2. What was verified, and where
 
