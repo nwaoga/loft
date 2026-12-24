@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { ask, cancelAsk, getConversation, importConversation, openSource } from "../api";
+  import { addSampleDocs, ask, cancelAsk, getConversation, importConversation, openSource, sampleDocsAvailable } from "../api";
   import { ui, drop, type Tab } from "../state.svelte";
   import type { AskStats, Conversation, MessageStatus, SavedMessage, Source } from "../types";
   import { fileTag } from "../format";
@@ -59,6 +59,20 @@
   // "Chat & Answers" options: a sheet over the conversation, opened from the
   // button beside Send. Esc closes it (and must not also close the panel).
   let optionsOpen = $state(false);
+  let sampleAvailable = $state(false);
+  let sampleBusy = $state(false);
+
+  async function trySampleDocs() {
+    sampleBusy = true;
+    try {
+      await addSampleDocs();
+      ui.tab = "folders";
+    } catch (e) {
+      openError = String(e);
+    } finally {
+      sampleBusy = false;
+    }
+  }
   $effect(() => {
     if (!optionsOpen) return;
     // Caught on the way down, wherever the focus is, so that the panel's own
@@ -148,6 +162,7 @@
   }
 
   onMount(async () => {
+    sampleDocsAvailable().then((ok) => (sampleAvailable = ok));
     // Once: bring the conversation an older Loft kept in the webview's
     // storage into the chat history. (Left in place if that fails.)
     try {
@@ -577,7 +592,14 @@
         <span>{hint.text}</span>
         {#if hint.tab}
           {@const tab = hint.tab}
-          <button onclick={() => (ui.tab = tab)}>Open {tab === "settings" ? "Settings" : "Folders"}</button>
+          <div class="hint-actions">
+            <button onclick={() => (ui.tab = tab)}>Open {tab === "settings" ? "Settings" : "Folders"}</button>
+            {#if tab === "folders" && sampleAvailable}
+              <button class="secondary" disabled={sampleBusy} onclick={trySampleDocs}>
+                {sampleBusy ? "Adding…" : "Try sample-docs"}
+              </button>
+            {/if}
+          </div>
         {/if}
       </div>
     {/if}
@@ -969,6 +991,12 @@
   .hint-card span {
     flex: 1;
   }
+  .hint-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex: none;
+  }
   .hint-card button {
     flex: none;
     font-size: 12.5px;
@@ -981,6 +1009,17 @@
   }
   .hint-card button:hover {
     background: var(--raised-hover);
+  }
+  .hint-card button.secondary {
+    color: var(--text-dim);
+    background: transparent;
+  }
+  .hint-card button.secondary:hover {
+    color: var(--text);
+    background: var(--field-bg-hover);
+  }
+  .hint-card button:disabled {
+    opacity: 0.55;
   }
 
   /* Example questions */

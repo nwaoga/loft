@@ -81,6 +81,7 @@
       "ctx": 8192,
       "repo": "gpustack/bge-m3-GGUF",
       "file": "bge-m3-FP16.gguf",
+      "minScore": 0.42,
       "url": "https://huggingface.co/gpustack/bge-m3-GGUF/resolve/main/bge-m3-FP16.gguf",
       "sha256": "daec91ffb5dd0c27411bd71f29932917c49cf529a641d0168496c3a501e3062c"
     },

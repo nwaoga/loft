@@ -36,6 +36,10 @@ quick-xml = "0.37"                             # docx / pptx XML
 pdf-extract = "0.12"                           # PDF text
 sha2 = "0.10"                                  # verify downloaded models
 
+# Parent-death signal for llama-server on Linux (PR_SET_PDEATHSIG).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 # Job object so llama-server processes die with the app.
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell"] }

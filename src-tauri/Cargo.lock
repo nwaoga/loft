@@ -2220,6 +2220,7 @@ dependencies = [
  "blake3",
  "calamine",
  "ignore",
+ "libc",
  "notify",
  "pdf-extract",
  "quick-xml 0.37.5",

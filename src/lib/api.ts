@@ -780,7 +780,7 @@ export async function addDocuments(paths: string[]): Promise<AddDocumentsResult>
   const names = paths.map((p) => p.split(/[\\/]/).pop() || p);
   let lib = mockFolders.find((f) => f.path.endsWith("Library"));
   if (!lib) {
-    lib = { id: "lib", path: "~/Loft/Library", status: "ready", fileCount: 0, chunkCount: 0 };
+    lib = { id: "lib", path: "~/Loft/Library", status: "ready", fileCount: 0, chunkCount: 0, isLibrary: true };
     mockFolders = [...mockFolders, lib];
   }
   lib.fileCount += names.length;
@@ -810,6 +810,36 @@ export async function reindexFolder(id: string): Promise<void> {
   if (isTauri()) return invoke<void>("reindex_folder", { id });
   const f = mockFolders.find((x) => x.id === id);
   if (f) f.status = "indexing";
+}
+
+/** Stop indexing for a folder (in-flight or queued). */
+export async function cancelIndex(id: string): Promise<void> {
+  if (isTauri()) return invoke<void>("cancel_index", { id });
+  const f = mockFolders.find((x) => x.id === id);
+  if (f && (f.status === "indexing" || f.status === "pending")) f.status = "pending";
+}
+
+/** True when this build can see the bundled sample-docs folder. */
+export async function sampleDocsAvailable(): Promise<boolean> {
+  if (isTauri()) return invoke<boolean>("sample_docs_available");
+  return true;
+}
+
+/** Add and index the bundled sample-docs folder. */
+export async function addSampleDocs(): Promise<FolderInfo> {
+  if (isTauri()) return invoke<FolderInfo>("add_sample_docs");
+  const existing = mockFolders.find((f) => f.path.includes("sample-docs"));
+  if (existing) return structuredClone(existing);
+  const f: FolderInfo = {
+    id: "sample",
+    path: "~/Projects/loft/sample-docs",
+    status: "indexing",
+    fileCount: 0,
+    chunkCount: 0,
+    progress: { done: 0, total: 7, current: "project-plan.md" },
+  };
+  mockFolders = [...mockFolders, f];
+  return structuredClone(f);
 }
 
 export async function deleteIndex(id: string): Promise<void> {

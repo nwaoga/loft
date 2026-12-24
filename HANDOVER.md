@@ -236,7 +236,7 @@ the chat model was asked. Each embedding model now has its own floor in `catalog
 (`minScore`: 0.45 for Nomic, 0.20 for EmbeddingGemma). On the first machine `scripts\win-smoke.bat`
 then reached `[dev] 17 DONE` with Qwen 2.5 3B and EmbeddingGemma, and again with Qwen and
 Nomic. **Still to check:** the Llama 3.2 / EmbeddingGemma pair itself on this machine (the
-re-test used Qwen as the chat model), and BGE-M3, which has no measured floor.
+re-test used Qwen as the chat model). BGE-M3's floor is 0.42 from a dense-weight measurement on `sample-docs`; a GGUF/`llama-server` re-check is still worth doing.
 
 ### GitHub-hosted macOS 15, Apple Silicon — 14 November 2026
 

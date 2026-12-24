@@ -14,8 +14,8 @@ to check the rest on other hardware and operating systems.
   produced an ad-hoc-signed `.app` and `.dmg` that launched. **The owner has pressed
   Cmd+Shift+Space on a real Retina Mac and it summoned Loft.** The runner itself is not
   Retina and did not press the key or open the tray menu. **Still not done on macOS:**
-  opening the tray menu, dragging the floating window, battery or power switching (still
-  unimplemented and always treated as mains), OCR, and the full `smoke-ui.js` /
+  opening the tray menu, dragging the floating window, battery or power switching (now
+  read via `pmset`, but not yet re-verified on a Retina Mac), OCR, and the full `smoke-ui.js` /
   `smoke-restart.js` scripts.
 - **Linux x64 has been built and run once, under Xvfb at 1920×1080.** The record (CPU
   answer, window sizes, the panel icon, Ctrl+Shift+Space via `xdotool`, the `.deb` and
@@ -33,10 +33,12 @@ to check the rest on other hardware and operating systems.
   run for those two engines.
 - **The relevance floor is measured for two embedding models only.** Each embedding model
   scores on its own scale, so each has its own floor in `catalog.json` (`minScore`): 0.45 for
-  Nomic Embed Text and 0.20 for EmbeddingGemma, both measured on the sample folder. (With one
-  floor for both, EmbeddingGemma found nothing: it scores a relevant excerpt around 0.25 to
-  0.35.) **BGE-M3 has not been measured** and takes the default of 0.45, which may be wrong
-  for it. Other folders may sit differently from the sample one.
+  Nomic Embed Text, 0.20 for EmbeddingGemma, and 0.42 for BGE-M3, all measured on the sample
+  folder. (With one floor for both, EmbeddingGemma found nothing: it scores a relevant excerpt
+  around 0.25 to 0.35. BGE-M3's answerable hits start around 0.45, so the old default of 0.45
+  would have dropped some of them.) Other folders may sit differently from the sample one.
+  BGE-M3's floor came from the dense Hugging Face weights on `sample-docs`; a re-check through
+  the GGUF/`llama-server` path is still worth doing.
 - **Dragging the floating window and clicking the tray icon need a real hand.**
   The tests resize and move the window themselves. On the macOS runner the tray icon shows
   in the menu bar and nobody opened that menu; the owner has pressed Cmd+Shift+Space on a

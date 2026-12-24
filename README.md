@@ -135,7 +135,7 @@ The catalog is a built-in list. In Settings, download a chat model and an embedd
 </p>
 
 - Chat: Qwen2.5 3B Instruct (the recommended one), Llama 3.2 3B, Gemma 3 4B, Phi 3.5 Mini. All Q4_K_M.
-- Embeddings: Nomic Embed Text v1.5 (recommended), EmbeddingGemma 300M, and BGE-M3. The relevance floor is measured for the first two only. BGE-M3 still uses the default, which may be wrong for it.
+- Embeddings: Nomic Embed Text v1.5 (recommended), EmbeddingGemma 300M, and BGE-M3. Each has its own relevance floor in the catalog.
 - Picture descriptions are optional and off by default: SmolVLM 500M, a separate download. Descriptions are approximate and stored as such. Pictures inside PDFs and Office files are not described.
 
 Length, tone, citations, temperature, and whether answers may leave your files are a sheet of options beside Send. They stay in the webview's local storage. The full list is in [How it works](docs/how-it-works.md).

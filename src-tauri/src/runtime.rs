@@ -308,6 +308,26 @@ impl Runtime {
         cmd.current_dir(scratch_dir());
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         no_console_window(&mut cmd);
+        // Linux: ask the kernel to signal the child when Loft dies (including
+        // hard kills). Set in the child before exec so it survives into the
+        // server process. macOS has no equivalent; see kill_with_parent.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    // PR_SET_PDEATHSIG = 1
+                    if libc::prctl(1, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // Race: parent may already have died between fork and here.
+                    if libc::getppid() == 1 {
+                        libc::raise(libc::SIGTERM);
+                    }
+                    Ok(())
+                });
+            }
+        }
 
         let mut child = cmd
             .spawn()
@@ -779,8 +799,27 @@ fn kill_with_parent(child: &Child) {
     }
 }
 
+/// Non-Windows: keep a tiny watchdog that ends the server if Loft vanishes.
+/// On Linux, `PR_SET_PDEATHSIG` (set in `pre_exec` above) is the primary
+/// path; the watchdog covers macOS and is a belt-and-braces backup on Linux.
+/// The watcher exits once the child is gone (normal stop / replace), so engine
+/// switches do not pile up shell processes.
 #[cfg(not(target_os = "windows"))]
-fn kill_with_parent(_child: &Child) {}
+fn kill_with_parent(child: &Child) {
+    let child_pid = child.id();
+    let parent_pid = std::process::id();
+    let _ = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "setsid sh -c 'while kill -0 {parent_pid} 2>/dev/null && kill -0 {child_pid} 2>/dev/null; do sleep 1; done; \
+             if ! kill -0 {parent_pid} 2>/dev/null; then kill -TERM {child_pid} 2>/dev/null; sleep 2; kill -KILL {child_pid} 2>/dev/null; fi' \
+             </dev/null >/dev/null 2>&1 &"
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
 
 // ---------------------------------------------------------------------------
 // Tests. The ignored ones start real servers against the downloaded models:

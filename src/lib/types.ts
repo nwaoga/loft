@@ -32,6 +32,8 @@ export interface FolderInfo {
   status: FolderStatus;
   fileCount: number;
   chunkCount: number;
+  /** Loft's own drop-target library (`<app data>/Library`). */
+  isLibrary?: boolean;
   /** present while status === "indexing" */
   progress?: {
     done: number;
@@ -42,6 +44,8 @@ export interface FolderInfo {
     chunksTotal?: number;
   };
   error?: string;
+  /** Informational note after a run (partial files, unreadables), not a failure. */
+  note?: string;
 }
 
 /** What happened to the files dropped on the window. Each list holds names. */

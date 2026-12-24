@@ -217,7 +217,7 @@ question ─► [rewrite if follow-up] ─► embed ─► search ─► select 
    counts and an everyday word does not. A word with punctuation inside ("INV-2024-0113")
    matches as a phrase. Matching ignores case and accents; there is no stemming.
 3. **Select**: by meaning, nothing if the best match is below the embedding model's floor
-   (`minScore` in the catalog: 0.45 for Nomic, 0.20 for EmbeddingGemma, 0.45 where none is
+   (`minScore` in the catalog: 0.45 for Nomic, 0.20 for EmbeddingGemma, 0.42 for BGE-M3, 0.45 where none is
    given); otherwise the matches within 0.12 of the best, up to about 6,400 bytes. The
    keyword hits are then merged in by rank (reciprocal rank fusion, `with_keyword_hits`)
    within the same byte budget. They need no minimum similarity, so a question that only a
@@ -527,8 +527,8 @@ names the script to run. The user's own folders and settings are not read or cha
   laptop. Other NPUs, drivers and models are unknown.
 - The relevance floor is per embedding model, because each model scores on its own scale
   (best match per question on the sample folder: Nomic 0.47 to 0.58 for unrelated questions
-  and 0.57 to 0.84 for answerable ones; EmbeddingGemma 0.00 to 0.19 and 0.25 to 0.75). It has
-  been measured for those two only: BGE-M3 takes the default.
+  and 0.57 to 0.84 for answerable ones; EmbeddingGemma 0.00 to 0.19 and 0.25 to 0.75; BGE-M3
+  0.24 to 0.41 and 0.45 to 0.71). Floors in `catalog.json`: 0.45 / 0.20 / 0.42.
 - Energy use has not been measured: that needs the performance test to be run on battery.
 - The engine choices are global, not per model.
 - Code is indexed as plain text: chunks ignore function boundaries.

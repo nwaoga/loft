@@ -2023,6 +2023,9 @@ pub fn run() {
             jobs::add_folder,
             jobs::add_documents,
             jobs::reindex_folder,
+            jobs::cancel_index,
+            jobs::sample_docs_available,
+            jobs::add_sample_docs,
             jobs::delete_index,
             jobs::remove_folder,
             ask,
@@ -2074,8 +2077,7 @@ mod tests {
         // Measured on the sample folder (see rag::MIN_SCORE).
         assert_eq!(floor("nomic-embed-text-v1.5"), Some(0.45));
         assert_eq!(floor("embeddinggemma-300m"), Some(0.2));
-        // Not measured yet: takes the default.
-        assert_eq!(floor("bge-m3"), None);
+        assert_eq!(floor("bge-m3"), Some(0.42));
         // Only embedding models have one, and every one given is a sane similarity.
         for entry in &catalog {
             if let Some(score) = entry.min_score {

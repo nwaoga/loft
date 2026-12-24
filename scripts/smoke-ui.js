@@ -173,13 +173,32 @@
     await options.reset();
     await options.radio("Collapsed by default");
     await options.close();
-    const act = (title) => $(`button[title^="${title}"]`, sampleRow()).click();
+    // Folder actions that now open an inline confirmation (Rebuild / Delete / Remove).
+    const act = async (title) => {
+      const btn = $(`button[title^="${title}"]`, sampleRow());
+      if (!btn) throw new Error(`no folder button titled "${title}"`);
+      btn.click();
+      await sleep(80);
+      const confirm = $(".confirm", sampleRow());
+      if (!confirm) return;
+      const want = title.startsWith("Rebuild")
+        ? "Rebuild"
+        : title.startsWith("Delete")
+          ? "Delete"
+          : title.startsWith("Remove")
+            ? "Remove"
+            : null;
+      if (!want) return;
+      const go = $$("button", confirm).find((b) => text(b) === want);
+      if (!go) throw new Error(`confirm "${want}" missing after "${title}"`);
+      go.click();
+    };
 
     // (A previous run may have left the sample folder un-indexed.)
     if (text($(".hint-card")).includes("Nothing is indexed")) {
       $(".hint-card button").click();
       await waitFor(() => $(".folder"), 5000, "the folder list");
-      act("Rebuild");
+      await act("Rebuild");
       await waitFor(() => sampleStatus().includes("watching"), 120000, "indexing to finish");
       await log(`2b indexed via the hint card | ${folderLine()}`);
       tab("Ask");
@@ -654,14 +673,14 @@
       const s = sampleStatus();
       if (seen[seen.length - 1] !== s) seen.push(s);
     }, 15);
-    act("Rebuild");
+    await act("Rebuild");
     await sleep(3000);
     clearInterval(watch);
     await log(`7 statuses during Rebuild | ${seen.join(" -> ")}`);
     await waitFor(() => sampleStatus().includes("watching"), 120000, "the rebuild to finish");
     await log(`8 rebuilt | ${folderLine()}`);
 
-    act("Delete indexed data");
+    await act("Delete indexed data");
     await waitFor(() => sampleStatus().includes("Not indexed"), 20000, "the index to be deleted");
     await log(`9 index deleted | ${folderLine()}`);
     tab("Ask");
@@ -684,7 +703,7 @@
     await log(`10b asked anyway | ${text($(".turn.last .answer"))}`);
     tab("Folders");
     await sleep(300);
-    act("Rebuild");
+    await act("Rebuild");
     await waitFor(() => sampleStatus().includes("watching"), 120000, "re-indexing to finish");
     await log(`11 re-indexed | ${folderLine()}`);
     tab("Ask");
