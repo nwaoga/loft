@@ -63,6 +63,33 @@ Smaller changes that came out of testing, worth knowing about:
   in the running app (the OS drop event, the copy, the index, the banner) has not been
   exercised end to end; no automated test covers it yet. Worth checking: dropping one file, a
   folder, an unsupported type (e.g. a `.zip`), and the same file twice.
+- Added 24 December 2026: **indexing no longer loses content quietly.** Four changes, on
+  branch `indexing-reliability`:
+  - When the embedding model stops answering, the file being indexed is not stored. Before,
+    it was stored with whichever chunks had succeeded and then skipped as unchanged for
+    good. Only text the server *refuses* is still shortened or left out (`embed.rs`
+    `EmbedError`, `indexer.rs` `embed_or_stop`).
+  - A directory or file the scan cannot read no longer counts as deleted: what was indexed
+    from it is kept, and the folder says "Part of this folder could not be opened…"
+    (`indexer.rs` `Scan`, `gone`).
+  - A file that cannot be parsed is recorded with the kind `unreadable` and no chunks, so
+    it is not parsed (or put through OCR) again until its contents change. It is left out of
+    the folder's file count and still reported as "could not be read" (`store.rs`
+    `unreadable_files`).
+  - When the embedding server is ready again with the same model (after a crash, or a change
+    of device), folders left in `error`, `pending` or `indexing` are queued again
+    (`jobs.rs` `resume_interrupted`, called from `engine.rs`). `indexed_with` is now set
+    only once the index was really prepared, so a failed first probe is retried.
+
+  **Verified** on Windows 11: `cargo test --lib`, 101 passed. The first three are tested
+  against a stand-in embedding server that dies mid-file, answers with garbage, or refuses
+  chunks (`indexer::tests`). **Not verified:** the app was not run. The restart-then-resume
+  sequence has no test beyond which folder states are re-queued: worth killing the
+  embedding `llama-server` during a long index run and watching the folder go to an error
+  and then index again by itself. A real scan error (unplugging a share during a run) has
+  not been produced either; the rule is tested on its own. Whether dense text exceeds the
+  embedding server's 512-token batch is still an open question (index a dense CSV and look
+  for "input is too large" in the engine log).
 
 ## 2. What was verified, and where
 

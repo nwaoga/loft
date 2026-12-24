@@ -296,7 +296,7 @@ async fn run_job(app: &AppHandle, folder_id: i64, force: bool, cancel: Arc<Atomi
         Ok(summary) if summary.cancelled => set_status(app, folder_id, "pending"),
         Ok(summary) => {
             set_status(app, folder_id, "ready");
-            if let Some(note) = run_note(summary.failed, summary.partial) {
+            if let Some(note) = run_note(summary.failed, summary.partial, summary.unscanned) {
                 set_error(app, folder_id, Some(note));
             }
         }
@@ -309,7 +309,7 @@ async fn run_job(app: &AppHandle, folder_id: i64, force: bool, cancel: Arc<Atomi
 }
 
 /// What the folder shows after a run, when something was left out.
-fn run_note(failed: u32, partial: u32) -> Option<String> {
+fn run_note(failed: u32, partial: u32, unscanned: u32) -> Option<String> {
     let files = |n: u32| if n == 1 { "file" } else { "files" };
     let mut notes = Vec::new();
     if failed > 0 {
@@ -323,20 +323,38 @@ fn run_note(failed: u32, partial: u32) -> Option<String> {
             indexer::MAX_CHUNKS_PER_FILE,
         ));
     }
+    if unscanned > 0 {
+        notes.push("Part of this folder could not be opened, so what was indexed from it before has been kept.".to_string());
+    }
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 #[cfg(test)]
 mod note_tests {
-    use super::run_note;
+    use super::{needs_resuming, run_note};
+
+    #[test]
+    fn only_unfinished_folders_are_resumed() {
+        for status in ["error", "pending", "indexing"] {
+            assert!(needs_resuming(status), "{status}");
+        }
+        // 'idle' is an index the user deleted on purpose.
+        for status in ["ready", "idle"] {
+            assert!(!needs_resuming(status), "{status}");
+        }
+    }
 
     #[test]
     fn a_run_says_what_was_left_out() {
-        assert_eq!(run_note(0, 0), None);
-        assert_eq!(run_note(1, 0).as_deref(), Some("1 file could not be read."));
-        assert_eq!(run_note(0, 1).as_deref(), Some("1 very large file was only partly indexed (the first 2000 chunks)."));
+        assert_eq!(run_note(0, 0, 0), None);
+        assert_eq!(run_note(1, 0, 0).as_deref(), Some("1 file could not be read."));
         assert_eq!(
-            run_note(3, 2).as_deref(),
+            run_note(0, 0, 2).as_deref(),
+            Some("Part of this folder could not be opened, so what was indexed from it before has been kept.")
+        );
+        assert_eq!(run_note(0, 1, 0).as_deref(), Some("1 very large file was only partly indexed (the first 2000 chunks)."));
+        assert_eq!(
+            run_note(3, 2, 0).as_deref(),
             Some("3 files could not be read. 2 very large files were only partly indexed (the first 2000 chunks each).")
         );
     }
@@ -418,20 +436,23 @@ pub fn spawn_debouncer(app: AppHandle, mut rx: UnboundedReceiver<i64>) {
 /// Called whenever the embedding server becomes ready (app start, or a model
 /// switch): make the vector table match the model, then bring every folder up
 /// to date. A model change resets the index, so those passes re-embed everything.
-pub async fn on_embed_ready(app: AppHandle) {
+///
+/// Returns false when the index could not be prepared (the probe failed, say),
+/// so the caller knows to try again the next time the server is ready.
+pub async fn on_embed_ready(app: AppHandle) -> bool {
     let (port, model_id) = {
         let state = app.state::<AppState>();
         let rt = state.runtime.lock().unwrap();
         match rt.embed.as_ref() {
             Some(server) => (server.port, server.model_id.clone()),
-            None => return,
+            None => return false,
         }
     };
     let dim = match crate::embed::embed_one(port, "dimension probe").await {
         Ok(v) => v.len(),
         Err(err) => {
             eprintln!("Loft: embedding probe failed: {err}");
-            return;
+            return false;
         }
     };
     let folders = {
@@ -439,7 +460,7 @@ pub async fn on_embed_ready(app: AppHandle) {
         let mut store = state.store.lock().unwrap();
         if let Err(err) = store.ensure_embedding_space(&model_id, dim) {
             eprintln!("Loft: could not prepare the vector index: {err}");
-            return;
+            return false;
         }
         let rows = store.list_folders().unwrap_or_default();
         rows
@@ -460,6 +481,46 @@ pub async fn on_embed_ready(app: AppHandle) {
         }
     }
     emit_changed(&app);
+    true
+}
+
+/// Called when the embedding server is ready again with the model the index
+/// was already built with: after a crash and restart, or a change of device.
+/// The index itself is fine, but a run that the server's stopping cut short
+/// left its folder in `error` (or `pending`, or `indexing`), and nothing else
+/// would start it again. Folders that are `ready` or `idle` are left alone.
+pub fn resume_interrupted(app: &AppHandle) {
+    let folders = {
+        let state = app.state::<AppState>();
+        let rows = state.store.lock().unwrap().list_folders().unwrap_or_default();
+        rows
+    };
+    let mut resumed = false;
+    for folder in folders {
+        if !needs_resuming(&folder.status) {
+            continue;
+        }
+        let watching = app
+            .state::<AppState>()
+            .index
+            .watchers
+            .lock()
+            .unwrap()
+            .contains_key(&folder.id);
+        if !watching {
+            start_watcher(app, folder.id, &folder.path);
+        }
+        request_index(app, folder.id, false);
+        resumed = true;
+    }
+    if resumed {
+        emit_changed(app);
+    }
+}
+
+/// True for a folder whose last run did not finish.
+fn needs_resuming(status: &str) -> bool {
+    matches!(status, "error" | "pending" | "indexing")
 }
 
 // ------------------------------ commands ---------------------------------

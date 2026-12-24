@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::chunk::{chunk_sections, CHUNK_MAX, CHUNK_OVERLAP};
+use crate::embed::EmbedError;
 use crate::parse::{self, Kind};
 use crate::store::{ChunkInput, FileRecord, Store};
 use crate::vision::Describer;
@@ -75,6 +76,9 @@ pub struct Summary {
     pub unchanged: u32,
     pub removed: u32,
     pub failed: u32,
+    /// Places in the folder that could not be listed this time. Whatever was
+    /// indexed from them before is kept.
+    pub unscanned: u32,
     /// Files so large that only their first `MAX_CHUNKS_PER_FILE` chunks were indexed.
     pub partial: u32,
     pub chunks: u32,
@@ -90,6 +94,9 @@ enum Outcome {
 enum FileError {
     /// This file could not be indexed; carry on with the rest.
     Skip(String),
+    /// The file's contents cannot be parsed, and that has been recorded. (The
+    /// run counts these from the store when it ends, old and new alike.)
+    Unreadable(String),
     /// The whole job cannot continue (store or embedding server is down).
     Fatal(String),
     /// The run was stopped in the middle of this file; nothing of it is stored.
@@ -101,6 +108,19 @@ fn cap_chunks(chunks: &mut Vec<ChunkInput>, max: usize) -> bool {
     let cut = chunks.len() > max;
     chunks.truncate(max);
     cut
+}
+
+/// The `kind` a file is recorded under when its contents could not be parsed.
+/// It has no chunks; the record is there so the same bytes are not parsed
+/// (and perhaps put through OCR) again on every run.
+pub const UNREADABLE_KIND: &str = "unreadable";
+
+enum PrepareError {
+    /// The file could not be read off the disk (locked, gone, no permission).
+    /// That can change without the file changing, so nothing is remembered.
+    Read(String),
+    /// These exact bytes cannot be parsed.
+    Parse { hash: String, reason: String },
 }
 
 enum Prepared {
@@ -127,9 +147,54 @@ pub fn is_ignored_relative(rel: &Path) -> bool {
     })
 }
 
+/// What a walk of a folder found.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// Every indexable file, sorted by path.
+    pub files: Vec<(PathBuf, Kind)>,
+    /// Directories and files the walk could not read (a share that dropped, a
+    /// cloud folder that is offline, a permission error). Their absence from
+    /// `files` says nothing about whether they still exist.
+    pub unreadable: Vec<PathBuf>,
+    /// An error that named no path: the whole listing may be short.
+    pub incomplete: bool,
+}
+
+impl Scan {
+    /// True when `path` not being in `files` is no proof that it is gone.
+    pub fn may_have_missed(&self, path: &Path) -> bool {
+        self.incomplete || self.unreadable.iter().any(|bad| path.starts_with(bad))
+    }
+
+    /// How many places could not be read.
+    pub fn problems(&self) -> u32 {
+        self.unreadable.len() as u32 + u32::from(self.incomplete)
+    }
+}
+
+/// The path a walk error is about, when it names one.
+fn error_path(err: &ignore::Error) -> Option<PathBuf> {
+    match err {
+        ignore::Error::WithPath { path, .. } => Some(path.clone()),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => error_path(err),
+        _ => None,
+    }
+}
+
+/// Indexed paths that are really gone: not found by the scan, and not under
+/// anything the scan failed to read.
+fn gone<'a>(known: &'a [String], scan: &Scan) -> Vec<&'a str> {
+    let on_disk: HashSet<String> = scan.files.iter().map(|(p, _)| path_str(p)).collect();
+    known
+        .iter()
+        .filter(|path| !on_disk.contains(*path) && !scan.may_have_missed(Path::new(path)))
+        .map(String::as_str)
+        .collect()
+}
+
 /// Every indexable file under `root`, honouring .gitignore, skipping hidden
 /// files, dependency/build folders, lock files and oversized files.
-pub fn walk(root: &Path) -> Vec<(PathBuf, Kind)> {
+pub fn walk(root: &Path) -> Scan {
     let walker = ignore::WalkBuilder::new(root)
         .hidden(true)
         .git_ignore(true)
@@ -144,8 +209,23 @@ pub fn walk(root: &Path) -> Vec<(PathBuf, Kind)> {
         })
         .build();
 
-    let mut files = Vec::new();
-    for entry in walker.flatten() {
+    let mut scan = Scan::default();
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                // Only a failure to read the disk matters here (a malformed
+                // .gitignore line is not one).
+                if err.io_error().is_some() {
+                    match error_path(&err) {
+                        Some(path) => scan.unreadable.push(path),
+                        None => scan.incomplete = true,
+                    }
+                    eprintln!("Loft: could not scan part of {}: {err}", root.display());
+                }
+                continue;
+            }
+        };
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }
@@ -157,25 +237,34 @@ pub fn walk(root: &Path) -> Vec<(PathBuf, Kind)> {
         let Some(kind) = parse::kind_for(path) else {
             continue;
         };
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+        let size = match entry.metadata() {
+            Ok(meta) => meta.len(),
+            Err(_) => {
+                scan.unreadable.push(path.to_path_buf());
+                continue;
+            }
+        };
         if size == 0 || size > kind.max_bytes() {
             continue;
         }
-        files.push((path.to_path_buf(), kind));
+        scan.files.push((path.to_path_buf(), kind));
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    files
+    scan.files.sort_by(|a, b| a.0.cmp(&b.0));
+    scan
 }
 
 /// Read, hash, and (if changed) parse + chunk a file. Blocking. With
 /// `keep_picture`, a picture's bytes are handed back for describing.
-fn prepare(path: &Path, kind: Kind, known_hash: Option<String>, keep_picture: bool) -> Result<Prepared, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("read failed: {e}"))?;
+fn prepare(path: &Path, kind: Kind, known_hash: Option<String>, keep_picture: bool) -> Result<Prepared, PrepareError> {
+    let bytes = std::fs::read(path).map_err(|e| PrepareError::Read(format!("read failed: {e}")))?;
     let hash = blake3::hash(&bytes).to_hex().to_string();
     if known_hash.as_deref() == Some(hash.as_str()) {
         return Ok(Prepared::Unchanged);
     }
-    let sections = parse::parse(kind, &bytes)?;
+    let sections = match parse::parse(kind, &bytes) {
+        Ok(sections) => sections,
+        Err(reason) => return Err(PrepareError::Parse { hash, reason }),
+    };
     let chunks = chunk_sections(&sections, CHUNK_MAX, CHUNK_OVERLAP);
     let picture = (keep_picture && kind == Kind::Image).then(|| {
         let text = sections.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
@@ -200,8 +289,39 @@ fn truncate_chars(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// How long a server that failed to answer is given to show it is still up.
+const EMBED_HEALTH_WAIT: Duration = Duration::from_secs(5);
+
+/// Embed `inputs`, telling a refusal apart from a server that is not there.
+/// `Ok(None)` means the server answered and refused these inputs. A request
+/// that got no usable answer is tried once more if the server is still up;
+/// after that the file is given up on for this run (`Skip`, so nothing of it
+/// is stored and the next run reads it again), or the whole run is (`Fatal`)
+/// when the server has gone.
+async fn embed_or_stop(port: u16, inputs: &[String]) -> Result<Option<Vec<Vec<f32>>>, FileError> {
+    let mut retried = false;
+    loop {
+        match crate::embed::try_embed(port, inputs).await {
+            Ok(vectors) => return Ok(Some(vectors)),
+            Err(EmbedError::Rejected(_)) => return Ok(None),
+            Err(EmbedError::Unavailable(reason)) => {
+                if !crate::runtime::wait_healthy(port, EMBED_HEALTH_WAIT).await {
+                    return Err(FileError::Fatal("The embedding model stopped responding.".into()));
+                }
+                if retried {
+                    return Err(FileError::Skip(format!("could not be embedded: {reason}")));
+                }
+                retried = true;
+            }
+        }
+    }
+}
+
 /// Embed a file's chunks in batches. A chunk the server rejects (e.g. too many
 /// tokens) is retried alone, then truncated, then dropped — the rest survive.
+/// Only a refusal drops a chunk: when the server stops answering, the file is
+/// not stored at all, so it cannot be left half-indexed and then skipped as
+/// unchanged for ever after.
 /// `on_chunks(done, total)` follows the batches; a cancel is honoured between them.
 async fn embed_chunks(
     embed: &EmbedTarget,
@@ -227,21 +347,21 @@ async fn embed_chunks(
             .iter()
             .map(|c| embed_input(embed, file_name, &c.text))
             .collect();
-        match crate::embed::embed(embed.port, &inputs).await {
-            Ok(batch_vectors) => {
+        match embed_or_stop(embed.port, &inputs).await? {
+            Some(batch_vectors) => {
                 kept.extend(batch.iter().cloned());
                 vectors.extend(batch_vectors);
             }
-            Err(_) => {
+            // Something in the batch was refused: find out which chunk.
+            None => {
                 for chunk in batch {
-                    let mut result =
-                        crate::embed::embed_one(embed.port, &embed_input(embed, file_name, &chunk.text)).await;
-                    if result.is_err() {
-                        let shorter = truncate_chars(&chunk.text, 600);
-                        result =
-                            crate::embed::embed_one(embed.port, &embed_input(embed, file_name, shorter)).await;
+                    let whole = [embed_input(embed, file_name, &chunk.text)];
+                    let mut result = embed_or_stop(embed.port, &whole).await?;
+                    if result.is_none() {
+                        let shorter = [embed_input(embed, file_name, truncate_chars(&chunk.text, 600))];
+                        result = embed_or_stop(embed.port, &shorter).await?;
                     }
-                    if let Ok(vector) = result {
+                    if let Some(vector) = result.and_then(|mut v| v.pop()) {
                         kept.push(chunk.clone());
                         vectors.push(vector);
                     }
@@ -251,11 +371,6 @@ async fn embed_chunks(
     }
     on_chunks(chunks.len(), chunks.len());
     if kept.is_empty() {
-        if !crate::runtime::wait_healthy(embed.port, Duration::from_secs(3)).await {
-            return Err(FileError::Fatal(
-                "The embedding model stopped responding.".into(),
-            ));
-        }
         return Err(FileError::Skip("no chunk could be embedded".into()));
     }
     Ok((kept, vectors))
@@ -298,8 +413,22 @@ async fn index_one(
     let keep_picture = vision.is_some();
     let prepared = tokio::task::spawn_blocking(move || prepare(&owned, kind, known_hash, keep_picture))
         .await
-        .map_err(|e| FileError::Skip(format!("parser task failed: {e}")))?
-        .map_err(FileError::Skip)?;
+        .map_err(|e| FileError::Skip(format!("parser task failed: {e}")))?;
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(PrepareError::Read(reason)) => return Err(FileError::Skip(reason)),
+        Err(PrepareError::Parse { hash, reason }) => {
+            // Remember the failure against these bytes: the file is skipped
+            // as unchanged from now on, and read again once it changes.
+            let record = FileRecord { hash, mtime, size };
+            store
+                .lock()
+                .unwrap()
+                .replace_file(folder_id, path_key, &record, UNREADABLE_KIND, &[], &[])
+                .map_err(FileError::Fatal)?;
+            return Err(FileError::Unreadable(reason));
+        }
+    };
 
     match prepared {
         Prepared::Unchanged => {
@@ -364,21 +493,24 @@ pub async fn index_folder_with(
     mut on_progress: impl FnMut(&Progress) + Send,
 ) -> Result<Summary, String> {
     let walk_root = root.clone();
-    let files = tokio::task::spawn_blocking(move || walk(&walk_root))
+    let scan = tokio::task::spawn_blocking(move || walk(&walk_root))
         .await
         .map_err(|e| format!("folder scan failed: {e}"))?;
 
-    let mut summary = Summary::default();
+    let mut summary = Summary {
+        unscanned: scan.problems(),
+        ..Summary::default()
+    };
 
-    // Drop files that are gone (or no longer indexable).
-    let on_disk: HashSet<String> = files.iter().map(|(p, _)| path_str(p)).collect();
+    // Drop files that are gone (or no longer indexable) — but not those the
+    // scan merely failed to reach: a share that dropped for a moment must not
+    // cost the folder its index.
     let known = store.lock().unwrap().file_paths(folder_id)?;
-    for path in known {
-        if !on_disk.contains(&path) {
-            store.lock().unwrap().delete_file(folder_id, &path)?;
-            summary.removed += 1;
-        }
+    for path in gone(&known, &scan) {
+        store.lock().unwrap().delete_file(folder_id, path)?;
+        summary.removed += 1;
     }
+    let files = scan.files;
 
     let mut progress = Progress {
         total: files.len() as u32,
@@ -424,6 +556,7 @@ pub async fn index_folder_with(
                 summary.failed += 1;
                 eprintln!("Loft: skipped {path_key}: {reason}");
             }
+            Err(FileError::Unreadable(reason)) => eprintln!("Loft: cannot read {path_key}: {reason}"),
             Err(FileError::Fatal(reason)) => return Err(reason),
             Err(FileError::Cancelled) => {
                 summary.cancelled = true;
@@ -435,6 +568,9 @@ pub async fn index_folder_with(
         progress.chunks_total = 0;
         on_progress(&progress);
     }
+    // Files recorded as unreadable are skipped as unchanged above; they still
+    // count, so the folder goes on saying that something was left out.
+    summary.failed += store.lock().unwrap().unreadable_files(folder_id)?;
     Ok(summary)
 }
 
@@ -549,6 +685,258 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ---- a stand-in embedding server, for the failure cases ----
+
+    /// What the stand-in does with a request: `Some((status, body))` answers
+    /// it, `None` drops the connection (a server that has gone).
+    type Handler = Arc<dyn Fn(&str, &str) -> Option<(u16, String)> + Send + Sync>;
+
+    /// A valid embeddings answer for the request `body` (4 dimensions).
+    fn vectors_for(body: &str) -> String {
+        let request: serde_json::Value = serde_json::from_str(body).unwrap();
+        let count = request["input"].as_array().map(Vec::len).unwrap_or(0);
+        let data: Vec<_> = (0..count)
+            .map(|i| serde_json::json!({ "index": i, "embedding": [0.1, 0.2, 0.3, 0.4] }))
+            .collect();
+        serde_json::json!({ "data": data }).to_string()
+    }
+
+    /// Serve HTTP on a free local port, one thread per connection.
+    fn fake_server(handler: Handler) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let handler = handler.clone();
+                std::thread::spawn(move || {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let (head_end, length) = loop {
+                        let Ok(n) = stream.read(&mut buf) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..at]).to_lowercase();
+                            let length = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (at + 4, length);
+                        }
+                    };
+                    while raw.len() < head_end + length {
+                        let Ok(n) = stream.read(&mut buf) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body = String::from_utf8_lossy(&raw[head_end..head_end + length]).into_owned();
+                    if let Some((status, answer)) = handler(&path, &body) {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        );
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn fresh_store(name: &str) -> (Arc<Mutex<Store>>, PathBuf) {
+        let db = std::env::temp_dir().join(format!("loft-idx-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let store = Store::open(&db).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        store.lock().unwrap().ensure_embedding_space("fake", 4).unwrap();
+        (store, db)
+    }
+
+    async fn run(store: &Arc<Mutex<Store>>, folder: i64, dir: &Path, port: u16) -> Result<Summary, String> {
+        let embed = EmbedTarget { port, doc_prefix: String::new() };
+        index_folder(store.clone(), folder, dir.to_path_buf(), embed, Arc::new(AtomicBool::new(false)), |_| {}).await
+    }
+
+    /// Enough text for several embedding batches.
+    fn long_text() -> String {
+        (0..900).map(|i| format!("Line {i}: the warehouse inventory count for aisle {i} was verified.\n")).collect()
+    }
+
+    /// The embedding server dies after the first batch of a large file. The
+    /// file must not be stored with only that batch (it would then be skipped
+    /// as unchanged for good); the run fails, and the next one indexes it whole.
+    #[tokio::test]
+    async fn a_server_that_stops_never_leaves_a_file_half_indexed() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = temp_dir("dies");
+        std::fs::write(dir.join("inventory.txt"), long_text()).unwrap();
+        let (store, db) = fresh_store("dies");
+        let folder = store.lock().unwrap().add_folder(&path_str(&dir)).unwrap();
+
+        let dies_after = Arc::new(AtomicUsize::new(1));
+        let served = Arc::new(AtomicUsize::new(0));
+        let (limit, count) = (dies_after.clone(), served.clone());
+        let port = fake_server(Arc::new(move |path, body| {
+            if count.load(Ordering::SeqCst) >= limit.load(Ordering::SeqCst) {
+                return None; // gone: embeddings and /health alike
+            }
+            if path == "/health" {
+                return Some((200, "{}".into()));
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            Some((200, vectors_for(body)))
+        }));
+
+        let err = run(&store, folder, &dir, port).await.unwrap_err();
+        assert_eq!(err, "The embedding model stopped responding.");
+        assert!(store.lock().unwrap().file_paths(folder).unwrap().is_empty(), "nothing of the file is stored");
+
+        // The server is back.
+        dies_after.store(usize::MAX, Ordering::SeqCst);
+        let summary = run(&store, folder, &dir, port).await.unwrap();
+        assert_eq!((summary.indexed, summary.failed), (1, 0));
+        assert!(summary.chunks as usize > EMBED_BATCH * 2, "the whole file, not one batch: {summary:?}");
+
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The server is up but its answer is unusable. That is not a refusal of
+    /// the text, so no chunk is dropped: the file is left for the next run.
+    #[tokio::test]
+    async fn an_unusable_answer_leaves_the_file_for_the_next_run() {
+        let dir = temp_dir("garbled");
+        std::fs::write(dir.join("inventory.txt"), long_text()).unwrap();
+        let (store, db) = fresh_store("garbled");
+        let folder = store.lock().unwrap().add_folder(&path_str(&dir)).unwrap();
+
+        let garbled = Arc::new(AtomicBool::new(true));
+        let flag = garbled.clone();
+        let port = fake_server(Arc::new(move |path, body| {
+            if path == "/health" {
+                return Some((200, "{}".into()));
+            }
+            if flag.load(Ordering::SeqCst) {
+                return Some((200, "<html>not an embedding</html>".into()));
+            }
+            Some((200, vectors_for(body)))
+        }));
+
+        let summary = run(&store, folder, &dir, port).await.unwrap();
+        assert_eq!((summary.indexed, summary.failed), (0, 1));
+        assert!(store.lock().unwrap().file_paths(folder).unwrap().is_empty());
+
+        garbled.store(false, Ordering::SeqCst);
+        let summary = run(&store, folder, &dir, port).await.unwrap();
+        assert_eq!((summary.indexed, summary.failed), (1, 0));
+
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refusal is still handled as before: the refused chunks are left out
+    /// and the rest of the file is stored.
+    #[tokio::test]
+    async fn refused_chunks_are_left_out_and_the_rest_kept() {
+        let dir = temp_dir("refused");
+        let text = format!("{}{}{}", long_text(), "POISON ".repeat(1200), long_text());
+        std::fs::write(dir.join("inventory.txt"), text).unwrap();
+        let (store, db) = fresh_store("refused");
+        let folder = store.lock().unwrap().add_folder(&path_str(&dir)).unwrap();
+
+        let port = fake_server(Arc::new(|path, body| {
+            if path == "/health" {
+                return Some((200, "{}".into()));
+            }
+            if body.contains("POISON") {
+                return Some((500, r#"{"error":{"message":"input is too large to process"}}"#.into()));
+            }
+            Some((200, vectors_for(body)))
+        }));
+
+        let summary = run(&store, folder, &dir, port).await.unwrap();
+        assert_eq!((summary.indexed, summary.failed), (1, 0));
+        let stored = store.lock().unwrap().list_folders().unwrap()[0].chunk_count;
+        assert_eq!(stored, summary.chunks);
+        assert!(stored as usize > EMBED_BATCH * 4, "both ends of the file survive: {stored}");
+
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file whose bytes cannot be parsed is remembered, so it is not parsed
+    /// again on every run; the folder goes on saying so; and it is read again
+    /// as soon as it changes.
+    #[tokio::test]
+    async fn an_unreadable_file_is_parsed_once_until_it_changes() {
+        let dir = temp_dir("unreadable");
+        std::fs::write(dir.join("notes.md"), "The pilot starts in February.").unwrap();
+        std::fs::write(dir.join("report.docx"), b"this is not a Word document").unwrap();
+        let (store, db) = fresh_store("unreadable");
+        let folder = store.lock().unwrap().add_folder(&path_str(&dir)).unwrap();
+        let port = fake_server(Arc::new(|path, body| {
+            Some((200, if path == "/health" { "{}".into() } else { vectors_for(body) }))
+        }));
+
+        let first = run(&store, folder, &dir, port).await.unwrap();
+        assert_eq!((first.indexed, first.unchanged, first.failed), (1, 0, 1));
+        assert_eq!(store.lock().unwrap().unreadable_files(folder).unwrap(), 1);
+        assert_eq!(store.lock().unwrap().list_folders().unwrap()[0].file_count, 1, "only the readable file counts");
+
+        // Nothing changed: the bad file is skipped without being parsed, and
+        // is still reported.
+        let second = run(&store, folder, &dir, port).await.unwrap();
+        assert_eq!((second.indexed, second.unchanged, second.failed), (0, 2, 1));
+
+        // Replaced with a real document: read again, and no longer reported.
+        std::fs::write(dir.join("report.docx"), fixtures::docx(&["Annual report", "Customer churn fell to three percent."])).unwrap();
+        let third = run(&store, folder, &dir, port).await.unwrap();
+        assert_eq!((third.indexed, third.unchanged, third.failed), (1, 1, 0));
+        assert_eq!(store.lock().unwrap().list_folders().unwrap()[0].file_count, 2);
+
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that was not found counts as deleted only when the scan could
+    /// actually see where it was.
+    #[test]
+    fn files_under_an_unreadable_place_are_not_taken_for_deleted() {
+        let root = Path::new("share");
+        let p = |rel: &str| path_str(&root.join(rel));
+        let known = vec![p("a.md"), p("deleted.md"), p("offline/b.md"), p("offline/deep/c.md"), p("offline-not/d.md")];
+        let found = |rels: &[&str]| rels.iter().map(|r| (root.join(r), Kind::Text)).collect::<Vec<_>>();
+
+        // A clean scan: whatever was not found is gone.
+        let clean = Scan { files: found(&["a.md"]), ..Scan::default() };
+        assert_eq!(gone(&known, &clean).len(), 4);
+
+        // One directory could not be listed: its files are kept, a sibling
+        // whose name merely starts the same way is not.
+        let partial = Scan { files: found(&["a.md"]), unreadable: vec![root.join("offline")], incomplete: false };
+        assert_eq!(gone(&known, &partial), vec![p("deleted.md"), p("offline-not/d.md")]);
+        assert_eq!(partial.problems(), 1);
+
+        // The root itself failed, or an error named no path: nothing is removed.
+        let root_failed = Scan { unreadable: vec![root.to_path_buf()], ..Scan::default() };
+        assert!(gone(&known, &root_failed).is_empty());
+        let unknown = Scan { incomplete: true, ..Scan::default() };
+        assert!(gone(&known, &unknown).is_empty());
+    }
+
     #[test]
     fn walk_filters_what_is_indexable() {
         let dir = temp_dir("walk");
@@ -566,6 +954,7 @@ mod tests {
         std::fs::write(dir.join("ignored.txt"), "nope").unwrap();
 
         let found: Vec<String> = walk(&dir)
+            .files
             .into_iter()
             .map(|(p, _)| p.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"))
             .collect();

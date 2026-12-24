@@ -8,6 +8,11 @@ cargo test --lib indexer::tests::end_to_end -- --ignored --nocapture  # real mod
 cargo test --lib models::tests::installed_models_match_catalog -- --ignored  # checksums
 ```
 
+The unit tests include indexing's failure cases, which need no model: `indexer::tests` starts a
+stand-in embedding server on a local port that dies in the middle of a file, answers with
+something that is not an embedding, or refuses some chunks. One of them waits five seconds for
+the "server" to come back, so the suite takes a little over that.
+
 To exercise the real UI in the native window without clicking, a debug build runs the script
 named by `LOFT_DEV_EVAL` inside the webview once the servers are up. `scripts/smoke-ui.js`
 drives ask / sources drawer / follow-ups / context stats / New chat / scans / every chat option / stop / switching
