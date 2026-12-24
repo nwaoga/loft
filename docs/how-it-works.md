@@ -30,7 +30,8 @@ What happens when something goes wrong part-way:
 
 ## How answers work
 
-1. The question is embedded and the 6 nearest chunks are fetched from the index.
+1. The question is embedded and the 6 nearest chunks are fetched from the index, along with
+   up to 3 chunks that hold a name, number or code from the question as written.
 2. Chunks well below the best match are dropped; the rest (up to ~6 KB) go into the prompt.
 3. The chat model answers from those excerpts only, streaming token by token. When the
    excerpts don't hold the answer, or the request isn't about the files at all, the reply is
@@ -121,8 +122,15 @@ after "When does the pilot start?" works. **New chat** starts over.
   matter: see [Chat history](#chat-history).
 - Before searching, the chat model rewrites a follow-up into a question that stands on its own
   ("Where does the pilot start?"), because searching for "Where?" finds nothing useful. If the
-  rewrite is unusable, the previous question is searched for together with the new one. This
+  rewrite is unusable, or a message such as "tell me about it" comes back unchanged, the
+  previous question is searched for together with the new one. This
   costs one short extra model call per follow-up; a first question skips it.
+- **Asking for more.** "Tell me more", "more detail please", "explain it in depth", "what
+  else?" and similar get a fuller answer for that turn. It is written as **Detailed**, whatever
+  the Answer length setting, from up to twice as many excerpts, with up to twice the answer
+  tokens (at least 1,024, at most 4,096). After an earlier answer, the model is told not to
+  repeat it. On the NPU (a 4,096-token context) the excerpts stay as usual and the answer gets
+  1,024 tokens, so everything still fits.
 - The prompt then holds the last 4 turns at most (about 2,400 bytes; long answers are cut to
   700 characters, oldest turns dropped first), the fresh excerpts, and the question.
 - Limits: the model can answer a follow-up from what was already said rather than from the new

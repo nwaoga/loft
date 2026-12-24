@@ -320,6 +320,16 @@ impl Options {
         }
     }
 
+    /// The options for a turn that asks for more detail: Detailed, whatever
+    /// the setting, with twice the answer length (at least 1024 tokens).
+    fn for_more_detail(&self) -> Options {
+        Options {
+            length: Length::Detailed,
+            max_tokens: self.max_tokens.saturating_mul(2).clamp(1024, 4096),
+            ..*self
+        }
+    }
+
     fn temperature(&self) -> f32 {
         if self.temperature.is_finite() {
             self.temperature.clamp(0.0, 1.0)
@@ -339,6 +349,46 @@ pub fn is_general(answer: &str) -> bool {
 /// Added to the system prompt when the question is a follow-up.
 const FOLLOW_UP_RULE: &str = "\n- This is a conversation. The earlier questions and answers show what the new question refers to; the facts must still come from the excerpts given with the new question.";
 
+// ------------------------------ more detail --------------------------------
+//
+// "Tell me more", "more detail please", "explain in depth": the user wants a
+// longer answer than the length setting gives. That turn is answered as
+// Detailed, whatever the setting, with twice the excerpts, and (after an
+// earlier answer) told not to repeat what was already said.
+
+/// Phrases asking for more than the usual answer (lower case, apostrophes dropped).
+const MORE_DETAIL: &[&str] = &[
+    "more detail", "more details", "more detailed", "in detail", "in more detail", "in depth", "in full",
+    "full detail", "full details", "all the details", "every detail", "tell me more", "say more", "more about",
+    "more info", "more information", "go deeper", "dig deeper", "elaborate", "expand on", "explain further",
+    "explain more", "explain fully", "explain properly", "longer answer", "everything about", "everything you know",
+    "thoroughly", "keep going", "what else",
+];
+
+/// More excerpts for a detail request (nearest chunks searched, prompt budget).
+const MORE_DETAIL_TOP_K: usize = 10;
+const MORE_DETAIL_BUDGET: usize = CONTEXT_BUDGET * 2;
+/// Context (tokens) the chat server needs for the extra excerpts and a long answer.
+const MORE_DETAIL_MIN_CONTEXT: u32 = 8192;
+
+/// Added to the rules when a follow-up asks for more.
+const MORE_DETAIL_RULE: &str = "\n- The user has asked for more detail. Do not just repeat your earlier answer: give the further details, steps, numbers and names the excerpts contain.";
+
+/// True when `question` asks for a fuller answer ("tell me more", "in detail").
+pub fn wants_more_detail(question: &str) -> bool {
+    let words: Vec<String> = question
+        .to_lowercase()
+        .replace(['\'', '’'], "")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    MORE_DETAIL.iter().any(|phrase| {
+        let phrase: Vec<&str> = phrase.split(' ').collect();
+        words.windows(phrase.len()).any(|w| w.iter().zip(&phrase).all(|(a, b)| a == b))
+    })
+}
+
 /// Turns a follow-up into a question that can be searched for on its own.
 const REWRITE_PROMPT: &str = "You rewrite the latest question of a conversation so that it can be understood on its own.\n\
 - Replace words such as it, he, she, they, that, this, there, then with what they refer to in the conversation.\n\
@@ -348,7 +398,7 @@ const REWRITE_PROMPT: &str = "You rewrite the latest question of a conversation 
 /// Worked examples shown to the model before the real rewrite request; small
 /// models follow examples far better than rules. (earlier question, earlier
 /// answer, latest question, its rewrite)
-const REWRITE_EXAMPLES: [(&str, &str, &str, &str); 4] = [
+const REWRITE_EXAMPLES: [(&str, &str, &str, &str); 5] = [
     (
         "Who is the landlord of the Elm Street flat?",
         "The landlord is Mr Okafor.",
@@ -373,7 +423,40 @@ const REWRITE_EXAMPLES: [(&str, &str, &str, &str); 4] = [
         "Where?",
         "Where is the dentist appointment on 12 May?",
     ),
+    (
+        "What is the boiler service plan?",
+        "It covers a yearly service and parts for five years.",
+        "Tell me about it",
+        "Tell me about the boiler service plan",
+    ),
 ];
+
+/// Words that point back at an earlier turn. A message using one, which the
+/// model "rewrote" unchanged, still needs the earlier question to be found.
+const REFERS_BACK: &[&str] = &[
+    "it", "its", "that", "this", "those", "these", "they", "them", "their", "he", "him", "his", "she", "her",
+    "there", "then", "more", "else", "same", "above", "previous", "former", "latter",
+];
+
+/// True when `question` leans on the conversation: it uses a word such as
+/// "it", "that" or "more".
+fn refers_back(question: &str) -> bool {
+    question
+        .to_lowercase()
+        .replace(['\'', '’'], "")
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| REFERS_BACK.contains(&w))
+}
+
+/// The words of `s`, lower case, without punctuation (to compare a rewrite
+/// with the question it came from).
+fn plain_words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
 
 /// One earlier exchange of the conversation, as the UI sends it back.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -618,6 +701,11 @@ fn with_keyword_hits(by_meaning: Vec<Hit>, by_keyword: Vec<Hit>, budget: usize) 
 /// when even the best one is a weak match; otherwise the hits close to the
 /// best one, up to the context budget.
 pub fn select_context(hits: Vec<Hit>, min_score: f32) -> Vec<Hit> {
+    select_context_within(hits, min_score, CONTEXT_BUDGET)
+}
+
+/// `select_context` with room for `budget` bytes of excerpts.
+fn select_context_within(hits: Vec<Hit>, min_score: f32, budget: usize) -> Vec<Hit> {
     let top = match hits.first() {
         Some(h) if h.score >= min_score => h.score,
         _ => return Vec::new(),
@@ -628,7 +716,7 @@ pub fn select_context(hits: Vec<Hit>, min_score: f32) -> Vec<Hit> {
         if hit.score < min_score || hit.score < top - SCORE_MARGIN {
             break; // hits are sorted, the rest are weaker still
         }
-        if !out.is_empty() && used + hit.text.len() > CONTEXT_BUDGET {
+        if !out.is_empty() && used + hit.text.len() > budget {
             break;
         }
         used += hit.text.len();
@@ -731,6 +819,10 @@ fn clean_rewrite(raw: &str, question: &str) -> Option<String> {
     }
     // A rewrite adds what the question left out; one with fewer words lost something.
     if line.split_whitespace().count() < question.split_whitespace().count() {
+        return None;
+    }
+    // "Tell me about it" given back as is: the model did not resolve "it".
+    if refers_back(question) && plain_words(line) == plain_words(question) {
         return None;
     }
     Some(line.to_string())
@@ -1100,9 +1192,20 @@ pub async fn answer(
         });
     }
 
-    let (hits, keyword_hits) = retrieve_k(store, ep.embed_port, &ep.query_prefix, &query, TOP_K).await?;
+    // "Tell me more": a Detailed answer from more excerpts, with more room.
+    // A small context (the NPU's 4096 tokens) keeps the usual excerpts and a
+    // 1024-token answer, so the prompt and the answer still fit.
+    let more = wants_more_detail(question);
+    let roomy = more && context_size(ep.chat_port).await.is_some_and(|n| n >= MORE_DETAIL_MIN_CONTEXT);
+    let options = match (more, roomy) {
+        (false, _) => ep.options,
+        (true, true) => ep.options.for_more_detail(),
+        (true, false) => Options { max_tokens: 1024, ..ep.options.for_more_detail() },
+    };
+    let (top_k, budget) = if roomy { (MORE_DETAIL_TOP_K, MORE_DETAIL_BUDGET) } else { (TOP_K, CONTEXT_BUDGET) };
+    let (hits, keyword_hits) = retrieve_k(store, ep.embed_port, &ep.query_prefix, &query, top_k).await?;
     let top_score = hits.first().map(|h| h.score);
-    let context = with_keyword_hits(select_context(hits, ep.min_score), keyword_hits, CONTEXT_BUDGET);
+    let context = with_keyword_hits(select_context_within(hits, ep.min_score, budget), keyword_hits, budget);
     // Nothing relevant in the files. Say so, and what Loft is here for,
     // without calling the model, unless the user allows general-knowledge answers.
     let decline = decline_message(&ep.folders);
@@ -1129,12 +1232,17 @@ pub async fn answer(
         });
     }
 
-    let messages = build_messages(question, &query, &history, &context, &ep.options, &decline);
+    let mut messages = build_messages(question, &query, &history, &context, &options, &decline);
+    if more && !history.is_empty() {
+        if let Some(rules) = messages[0]["content"].as_str().map(|r| format!("{r}{MORE_DETAIL_RULE}")) {
+            messages[0]["content"] = serde_json::Value::String(rules);
+        }
+    }
     let output = stream_chat(
         ep.chat_port,
         &messages,
-        ep.options.answer_tokens(),
-        ep.options.temperature(),
+        options.answer_tokens(),
+        options.temperature(),
         &cancel,
         &mut on_token,
     )
@@ -1504,9 +1612,76 @@ mod tests {
             clean_rewrite("\n Rewritten question: \"Where does the pilot start?\"\nBecause it refers to…", "Where?").as_deref(),
             Some("Where does the pilot start?")
         );
-        // Unchanged is fine; dropping words is not.
-        assert_eq!(clean_rewrite("Is that every day?", "Is that every day?").as_deref(), Some("Is that every day?"));
+        // Unchanged is fine for a question that stands alone; dropping words is not.
+        assert_eq!(
+            clean_rewrite("When is the car insurance due?", "When is the car insurance due?").as_deref(),
+            Some("When is the car insurance due?")
+        );
         assert_eq!(clean_rewrite("Is every day?", "Is that every day?"), None);
+        // Unchanged is not a rewrite when the question points back ("it",
+        // "that", "more"): the earlier question is searched for with it.
+        assert_eq!(clean_rewrite("tell me about it", "tell me about it"), None);
+        assert_eq!(clean_rewrite("Tell me about it.", "tell me about it"), None);
+        assert_eq!(clean_rewrite("Is that every day?", "Is that every day?"), None);
+        assert_eq!(
+            clean_rewrite("tell me more about the hub stock count", "tell me more").as_deref(),
+            Some("tell me more about the hub stock count")
+        );
+    }
+
+    #[test]
+    fn requests_for_more_detail_are_spotted() {
+        for q in [
+            "tell me more",
+            "Tell me more about the hub stock count",
+            "more detail please",
+            "Can you give me more details?",
+            "explain the PIN lockout in depth",
+            "Please elaborate",
+            "What else?",
+            "Go into it in more detail",
+            "I'd like everything about the supplier contract",
+        ] {
+            assert!(wants_more_detail(q), "{q:?} asks for more");
+        }
+        for q in [
+            "tell me about it",
+            "How much longer is the lease?",
+            "Does the contract continue after March?",
+            "Who owns the supplier contract?",
+            "What is the moreton branch address?",
+        ] {
+            assert!(!wants_more_detail(q), "{q:?} is an ordinary question");
+        }
+    }
+
+    #[test]
+    fn more_detail_is_a_detailed_and_longer_answer() {
+        let concise = Options { length: Length::Concise, max_tokens: 300, ..Options::default() };
+        let more = concise.for_more_detail();
+        assert_eq!(more.length, Length::Detailed);
+        assert_eq!(more.answer_tokens(), 1024, "never less than 1024");
+        assert_eq!(Options::default().for_more_detail().answer_tokens(), 2048, "twice the setting");
+        assert_eq!(Options { max_tokens: 4000, ..Options::default() }.for_more_detail().answer_tokens(), 4096);
+        // Tone and the files-only switch are kept.
+        let technical = Options { tone: Tone::Technical, files_only: false, ..Options::default() };
+        assert_eq!(technical.for_more_detail().tone, Tone::Technical);
+        assert!(!technical.for_more_detail().files_only);
+        // More room for excerpts: hits that the usual budget drops are kept.
+        let chunk = "x".repeat(1500);
+        let hits = || (0..8).map(|i| hit(&format!("/{i}.md"), &chunk, None, 0.8 - i as f32 * 0.01)).collect::<Vec<_>>();
+        assert_eq!(select_context(hits(), MIN_SCORE).len(), 4);
+        assert_eq!(select_context_within(hits(), MIN_SCORE, MORE_DETAIL_BUDGET).len(), 8);
+    }
+
+    #[test]
+    fn follow_up_words_are_spotted() {
+        for q in ["tell me about it", "Tell me more", "what else?", "explain that", "Who owns them?", "What's its cost?"] {
+            assert!(refers_back(q), "{q:?} points back");
+        }
+        for q in ["When is the car insurance due?", "Who owns the till integration?", "Summarise the project plan"] {
+            assert!(!refers_back(q), "{q:?} stands alone");
+        }
         assert_eq!(clean_rewrite("", "Where?"), None);
         assert_eq!(clean_rewrite("  \n ", "Where?"), None);
         assert_eq!(clean_rewrite(NOT_FOUND_MESSAGE, "Where?"), None);
@@ -1824,7 +1999,12 @@ mod tests {
         // (question, words the answer must contain, words it must not,
         //  words the search query must contain, should it be declined)
         type Step = (&'static str, &'static [&'static str], &'static [&'static str], &'static [&'static str], bool);
-        let conversations: [&[Step]; 5] = [
+        let conversations: [&[Step]; 6] = [
+            &[
+                ("Who owns the supplier contract?", &["Priya"], &[], &[], false),
+                // A bare "it" must be searched for as the contract, not as typed.
+                ("Tell me about it", &["BeanWorks"], &[], &["contract"], false),
+            ],
             &[
                 ("When does the pilot start?", &["February"], &[], &[], false),
                 ("Where?", &["Quayside"], &[], &["pilot"], false),
@@ -1924,8 +2104,35 @@ mod tests {
             }
         }
 
-        // Chat options. Answer length: the same questions asked three ways.
         let words = |s: &str| s.split_whitespace().count();
+
+        // "Tell me more" after an answer: longer, and still from the files.
+        for (first, more) in [
+            ("How do customers join the loyalty scheme?", "tell me more"),
+            ("What does the project plan say about the timeline?", "Can you go into more detail?"),
+        ] {
+            let one = answer(&store, &ep, first, &[], || false, |_| {}, |_| {}).await.unwrap();
+            let history = vec![Turn { question: first.into(), answer: one.answer.clone() }];
+            let started = Instant::now();
+            let two = answer(&store, &ep, more, &history, || false, |_| {}, |_| {}).await.unwrap();
+            eprintln!(
+                "\nmore detail: {first}\n   ({} words) {}\n   {more} -> searched for: {}\n   ({} words, {} sources, {:.1}s) {}",
+                words(&one.answer),
+                one.answer.trim(),
+                two.query,
+                words(&two.answer),
+                two.sources.len(),
+                started.elapsed().as_secs_f32(),
+                two.answer.trim()
+            );
+            if is_decline(&two.answer) || two.sources.is_empty() {
+                failures.push(format!("{more:?} after {first:?}: declined"));
+            } else if words(&two.answer) <= words(&one.answer) {
+                failures.push(format!("{more:?} after {first:?}: not longer than the first answer"));
+            }
+        }
+
+        // Chat options. Answer length: the same questions asked three ways.
         let with = |change: fn(&mut Options)| {
             let mut options = Options::default();
             change(&mut options);
