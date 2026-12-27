@@ -314,14 +314,18 @@ impl Runtime {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
+            // Capture Loft's pid before fork. After a parent death the child is
+            // reparented, so comparing against this pid is safer than assuming
+            // the new parent is always PID 1.
+            let parent_pid = std::process::id() as libc::pid_t;
             unsafe {
-                cmd.pre_exec(|| {
+                cmd.pre_exec(move || {
                     // PR_SET_PDEATHSIG = 1
                     if libc::prctl(1, libc::SIGTERM) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     // Race: parent may already have died between fork and here.
-                    if libc::getppid() == 1 {
+                    if libc::getppid() != parent_pid {
                         libc::raise(libc::SIGTERM);
                     }
                     Ok(())
@@ -808,13 +812,32 @@ fn kill_with_parent(child: &Child) {
 fn kill_with_parent(child: &Child) {
     let child_pid = child.id();
     let parent_pid = std::process::id();
+    // Record process start times so a reused PID is not treated as the original
+    // Loft or llama-server process.
+    let stamp = if cfg!(target_os = "linux") {
+        format!(
+            "stamp() {{ sed \"s/.*) //\" /proc/$1/stat 2>/dev/null | cut -d \" \" -f 20; }}; \
+             parent_stamp=$(stamp {parent_pid}); child_stamp=$(stamp {child_pid}); \
+             alive() {{ kill -0 $1 2>/dev/null && [ \"$(stamp $1)\" = \"$2\" ]; }}; \
+             while alive {parent_pid} \"$parent_stamp\" && alive {child_pid} \"$child_stamp\"; do sleep 1; done; \
+             if ! alive {parent_pid} \"$parent_stamp\"; then \
+               if alive {child_pid} \"$child_stamp\"; then kill -TERM {child_pid} 2>/dev/null; sleep 2; kill -KILL {child_pid} 2>/dev/null; fi; \
+             fi"
+        )
+    } else {
+        format!(
+            "stamp() {{ ps -p $1 -o lstart= 2>/dev/null; }}; \
+             parent_stamp=$(stamp {parent_pid}); child_stamp=$(stamp {child_pid}); \
+             alive() {{ kill -0 $1 2>/dev/null && [ \"$(stamp $1)\" = \"$2\" ]; }}; \
+             while alive {parent_pid} \"$parent_stamp\" && alive {child_pid} \"$child_stamp\"; do sleep 1; done; \
+             if ! alive {parent_pid} \"$parent_stamp\"; then \
+               if alive {child_pid} \"$child_stamp\"; then kill -TERM {child_pid} 2>/dev/null; sleep 2; kill -KILL {child_pid} 2>/dev/null; fi; \
+             fi"
+        )
+    };
     let _ = Command::new("sh")
         .arg("-c")
-        .arg(format!(
-            "setsid sh -c 'while kill -0 {parent_pid} 2>/dev/null && kill -0 {child_pid} 2>/dev/null; do sleep 1; done; \
-             if ! kill -0 {parent_pid} 2>/dev/null; then kill -TERM {child_pid} 2>/dev/null; sleep 2; kill -KILL {child_pid} 2>/dev/null; fi' \
-             </dev/null >/dev/null 2>&1 &"
-        ))
+        .arg(format!("setsid sh -c '{stamp}' </dev/null >/dev/null 2>&1 &"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

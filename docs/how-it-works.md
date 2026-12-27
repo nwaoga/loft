@@ -4,10 +4,21 @@ Indexing, answers, and the shape of the app. The short version is in the [README
 
 ## Indexing
 
-Add a folder in **Folders** and Loft reads every file it can (text and code, PDF, Word,
+Add a folder in **Folders**, choose **Try sample-docs** when that folder is available, or drop
+files onto the window. Dropped files are copied into Loft's library, which appears in Folders
+with a **Loft library** badge. Loft reads every file it can (text and code, PDF, Word,
 PowerPoint, spreadsheets, pictures), splits it into chunks, and keeps the index up to date as
 files change. While a folder is indexing it shows the file count and, for a large file, how far
-through that file it is ("orders.xlsx · 1,200 of 2,000 chunks").
+through that file it is ("orders.xlsx · 1,200 of 2,000 chunks"). A drop reports files queued
+for indexing, files kept without indexing, duplicates already in Loft, and items that could
+not be added.
+
+**Rebuild**, **Delete indexed data**, and **Remove** ask for confirmation first. **Stop
+indexing** ends the current run, or a folder still waiting to start. The folder then shows
+**Indexing stopped** and is left alone until you rebuild: launch, a returning embedding
+model, an embedding-model change, a picture-description change, and `resume_interrupted`
+do not start it again. A model change still clears the old vectors, so a stopped folder
+stays stopped with an empty index until Rebuild.
 
 Very large files are indexed **in part**: at most 2,000 chunks (about 3 MB of text) per file.
 Data exports such as spreadsheets of orders can hold tens of thousands of rows, which took a
@@ -63,7 +74,10 @@ A picture with no readable text is not indexed.
 
 Similarity alone cannot tell an unrelated question from a real one on a small folder (the
 scores overlap), so the similarity floor only filters the clearly unrelated and the model does
-the rest. Small models are not asked for inline citation numbers because they get them wrong.
+the rest. Each embedding model has its own floor in the catalog: 0.45 for Nomic, 0.20 for
+EmbeddingGemma, and 0.42 for BGE-M3. Search keeps a hit when its score is greater than or
+equal to that floor. Small models are not asked for inline citation numbers because they get
+them wrong.
 
 ### Chat & Answers options
 

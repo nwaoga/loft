@@ -65,12 +65,12 @@
         <h1 id="headline">Ask your files.<span>Stay offline.</span></h1>
         <p class="lede">Pick a folder and ask Loft a question. Get an answer with excerpts you can open, using an AI model running on your computer.</p>
         <div class="actions"><a class="button primary" href="https://github.com/nwaoga/loft/releases/latest">Download for Windows</a><a class="button" href="https://github.com/nwaoga/loft">View source</a></div>
-        <small>Windows x64 · <a href="https://github.com/nwaoga/loft/blob/main/docs/first-open.md">Unsigned installer guide</a></small>
+        <small>Under Assets, choose the x64 setup EXE or the MSI if available. · <a href="https://github.com/nwaoga/loft/blob/main/docs/first-open.md">Unsigned installer guide</a></small>
       </div>
       <figure><div class="stage"><img src="https://raw.githubusercontent.com/nwaoga/loft/main/docs/screenshots/answer.png" alt="Loft answering a question on Linux, with its source excerpts expanded"></div><figcaption>An answer in Loft with the source drawer open.</figcaption></figure>
     </section>
     <section class="overview guide" id="setup" aria-labelledby="setup-title">
-      <div><h2 id="setup-title">Set up your first models.</h2><p>Open the settings gear. Under <strong>Chat model</strong>, download and select Qwen2.5 3B Instruct. This model writes your answers.</p><p>Under <strong>Embedding model</strong>, select Nomic Embed Text v1.5. It finds passages related to your question. Once both models are active, you can index folders and ask questions offline.</p></div>
+      <div><h2 id="setup-title">Set up your first models.</h2><p>Open the settings gear. Under <strong>Chat model</strong>, download and select Qwen2.5 3B Instruct. This model writes your answers.</p><p>Under <strong>Embedding model</strong>, download and select Nomic Embed Text v1.5. It finds passages related to your question. Once both models are active, you can index folders and ask questions offline.</p></div>
       <figure><a class="shot" href="./images/models.png" aria-label="Open full-size screenshot: Chat and embedding model lists with Qwen and Nomic marked active"><img loading="lazy" src="./images/models.png" alt="Chat and embedding model lists with Qwen and Nomic marked active"></a><figcaption>The active labels show which two models Loft will use · <a href="./images/models.png">View full size</a></figcaption></figure>
     </section>
     <section class="overview" id="how" aria-labelledby="how-title">
@@ -89,7 +89,7 @@
       <figure><a class="shot" href="./images/power.png" aria-label="Open full-size screenshot: Plugged-in status, active devices and the two power profile selectors"><img loading="lazy" src="./images/power.png" alt="Plugged-in status, active devices and the two power profile selectors"></a><figcaption>Chat and embeddings are running on the NVIDIA GPU in this example · <a href="./images/power.png">View full size</a></figcaption></figure>
     </section>
     <section class="overview guide" id="benchmark" aria-labelledby="benchmark-title">
-      <div><h2 id="benchmark-title">Test your own hardware.</h2><p>In the same panel, open <strong>Test performance</strong> and run the test. Loft asks each installed engine the same question with your chat model. Compare time to first token for responsiveness and tokens per second for generation speed.</p><p>On the laptop shown, the RTX 4050 reached 58 tokens/s, Intel Iris Xe reached 8.7, and CPU reached 4.3. To compare battery use, unplug and test again.</p></div>
+      <div><h2 id="benchmark-title">Test your own hardware.</h2><p>In the same panel, open <strong>Test performance</strong> and run the test. Loft asks each installed engine the same question with your chat model. Compare time to first token for responsiveness and tokens per second for generation speed.</p><p>On the laptop shown, the RTX 4050 reached 58 tokens/s, Intel Iris Xe reached 8.7, and CPU reached 4.3. To compare performance on battery, unplug and test again.</p></div>
       <figure><a class="shot" href="./images/benchmark.png" aria-label="Open full-size screenshot: Benchmark results comparing an RTX 4050, Intel Iris Xe graphics and CPU"><img loading="lazy" src="./images/benchmark.png" alt="Benchmark results comparing an RTX 4050, Intel Iris Xe graphics and CPU"></a><figcaption>One laptop’s plugged-in results, with the fastest engine recommended below · <a href="./images/benchmark.png">View full size</a></figcaption></figure>
     </section>
     <section class="build" id="developers">

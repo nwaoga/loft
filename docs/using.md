@@ -11,7 +11,15 @@ npm run dev      # http://localhost:1420
 ```
 
 In the app: **Settings** (the gear) → download and select a chat model and an embedding
-model → **Folders** tab → add a folder → **Ask**. Ctrl/Cmd+Shift+Space summons the notch.
+model → **Folders** tab → add a folder, choose **Try sample-docs** when it is offered, or
+drop files onto the window → **Ask**. Dropped files are kept in the Loft library, which
+Folders marks with a **Loft library** badge. A drop says which files were queued for
+indexing, kept without indexing, already in Loft, or could not be added.
+Ctrl/Cmd+Shift+Space summons the notch.
+
+On a folder, **Rebuild**, **Delete indexed data**, and **Remove** ask for confirmation.
+**Stop indexing** ends a run that is in progress or still waiting. The folder then shows
+**Indexing stopped** and stays that way until you rebuild it.
 
 Settings also holds:
 

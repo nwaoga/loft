@@ -31,14 +31,18 @@ to check the rest on other hardware and operating systems.
 - **CUDA was run on one laptop, OpenVINO on two.** `fetch-llama cuda` /
   `fetch-llama openvino` share the rules of the in-app installer but have not themselves been
   run for those two engines.
-- **The relevance floor is measured for two embedding models only.** Each embedding model
+- **The relevance floor is measured for three embedding models.** Each embedding model
   scores on its own scale, so each has its own floor in `catalog.json` (`minScore`): 0.45 for
   Nomic Embed Text, 0.20 for EmbeddingGemma, and 0.42 for BGE-M3, all measured on the sample
-  folder. (With one floor for both, EmbeddingGemma found nothing: it scores a relevant excerpt
-  around 0.25 to 0.35. BGE-M3's answerable hits start around 0.45, so the old default of 0.45
-  would have dropped some of them.) Other folders may sit differently from the sample one.
+  folder. `select_context` keeps a hit when its score is greater than or equal to that floor.
+  (With one floor for both, EmbeddingGemma found nothing: it scores a relevant excerpt
+  around 0.25 to 0.35. BGE-M3's unrelated hits sit around 0.24 to 0.41, so a floor of 0.42
+  keeps the answerable ones.) Other folders may sit differently from the sample one.
   BGE-M3's floor came from the dense Hugging Face weights on `sample-docs`; a re-check through
   the GGUF/`llama-server` path is still worth doing.
+- **macOS power detection via `pmset` has not been verified on this Windows review machine**,
+  or on a real Retina Mac. Loft polls `pmset -g batt` every 30 seconds and treats an unread
+  result as unknown, which it already treats as mains power.
 - **Dragging the floating window and clicking the tray icon need a real hand.**
   The tests resize and move the window themselves. On the macOS runner the tray icon shows
   in the menu bar and nobody opened that menu; the owner has pressed Cmd+Shift+Space on a

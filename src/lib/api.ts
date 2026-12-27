@@ -800,7 +800,7 @@ export async function onFileDrop(handlers: {
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");
   return getCurrentWebview().onDragDropEvent((event) => {
     const p = event.payload;
-    if (p.type === "over") handlers.onOver?.();
+    if (p.type === "enter" || p.type === "over") handlers.onOver?.();
     else if (p.type === "drop") handlers.onDrop(p.paths);
     else if (p.type === "leave") handlers.onLeave?.();
   });
@@ -816,7 +816,7 @@ export async function reindexFolder(id: string): Promise<void> {
 export async function cancelIndex(id: string): Promise<void> {
   if (isTauri()) return invoke<void>("cancel_index", { id });
   const f = mockFolders.find((x) => x.id === id);
-  if (f && (f.status === "indexing" || f.status === "pending")) f.status = "pending";
+  if (f && (f.status === "indexing" || f.status === "pending")) f.status = "stopped";
 }
 
 /** True when this build can see the bundled sample-docs folder. */

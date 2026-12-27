@@ -29,7 +29,7 @@
 
 ## Download
 
-**Windows (x64).** Loft 0.1.2 is a full release. Download [Loft_0.1.2_x64-setup.exe](https://github.com/nwaoga/loft/releases/tag/v0.1.2) or [Loft_0.1.2_x64_en-US.msi](https://github.com/nwaoga/loft/releases/tag/v0.1.2). The `.exe` installs for the current user (no administrator needed) and adds Loft to the Start menu. Settings, models and indexes are kept in `%APPDATA%\com.loft.desktop`. The installer is unsigned, so Windows SmartScreen may warn: choose More info, then Run anyway. Check the download against `SHA256SUMS.txt`.
+**Windows (x64).** Open the [latest release](https://github.com/nwaoga/loft/releases/latest) and look under **Assets** for the x64 setup executable or the optional MSI. Verify the download against `SHA256SUMS.txt` before running it. The `.exe` installs for the current user (no administrator needed) and adds Loft to the Start menu. Settings, models and indexes are kept in `%APPDATA%\com.loft.desktop`. The installer is unsigned, so Windows SmartScreen may warn: choose More info, then Run anyway.
 
 **macOS and Linux.** No installer in this release yet. Build from source using the steps below.
 

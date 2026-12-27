@@ -268,10 +268,11 @@ impl Store {
         let had_data = current.is_some();
         let tx = self.conn.transaction().map_err(e)?;
         tx.execute_batch(
-            // 'idle' folders had their index deleted on purpose; leave them be.
+            // 'idle' folders had their index deleted on purpose; 'stopped'
+            // folders were cancelled on purpose. Leave both statuses alone.
             "DROP TABLE IF EXISTS vec_chunks;
              DELETE FROM files;
-             UPDATE folders SET status = 'pending' WHERE status != 'idle';",
+             UPDATE folders SET status = 'pending' WHERE status NOT IN ('idle', 'stopped');",
         )
         .map_err(e)?;
         tx.execute_batch(&format!(

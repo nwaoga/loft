@@ -21,6 +21,7 @@ export interface ModelInfo {
 
 export type FolderStatus =
   | "idle" // index deleted by the user; not indexed until they ask
+  | "stopped" // indexing stopped by the user; not indexed until they ask
   | "pending" // waiting to be indexed
   | "indexing"
   | "ready"
@@ -54,7 +55,7 @@ export interface AddDocumentsResult {
   added: string[];
   /** Already in the library (same content): nothing to do. */
   duplicates: string[];
-  /** Copied but not indexed — no parser handles this type. */
+  /** Copied but excluded by the indexer's file filters. */
   storedOnly: string[];
   /** Folders added in place as their own watched folders. */
   foldersAdded: string[];

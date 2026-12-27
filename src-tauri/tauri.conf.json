@@ -47,7 +47,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "binaries/": "binaries/"
+      "binaries/": "binaries/",
+      "../sample-docs/": "sample-docs/"
     },
     "longDescription": "Loft answers questions about the files in folders you choose, fully offline, using llama.cpp."
   }

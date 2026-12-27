@@ -8,8 +8,9 @@
 //!  * `folders:changed` events so the UI can refresh.
 //!
 //! Folder statuses: `pending` (waiting to be indexed), `indexing`, `ready`,
-//! `error`, and `idle` (the user deleted its index — left alone until they
-//! ask for a re-index).
+//! `error`, `idle` (the user deleted its index — left alone until they
+//! ask for a re-index), and `stopped` (the user stopped indexing — left
+//! alone until they ask for a re-index).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -161,7 +162,7 @@ pub fn reread_pictures(app: &AppHandle) -> Result<usize, String> {
         (store.forget_kind("image")?, store.list_folders()?)
     };
     for folder in folders {
-        if folder.status != "idle" {
+        if should_reindex_after_picture_change(&folder.status) {
             request_index(app, folder.id, false);
         }
     }
@@ -240,8 +241,23 @@ async fn worker(app: AppHandle, folder_id: i64) {
     }
 }
 
+fn follow_up_queued(app: &AppHandle, folder_id: i64) -> bool {
+    let state = app.state::<AppState>();
+    let jobs = state.index.jobs.lock().unwrap();
+    jobs.get(&folder_id).and_then(|job| job.pending).is_some()
+}
+
+fn mark_stopped(app: &AppHandle, folder_id: i64) {
+    set_status(app, folder_id, "stopped");
+    set_error(app, folder_id, None);
+}
+
 async fn run_job(app: &AppHandle, folder_id: i64, force: bool, cancel: Arc<AtomicBool>) {
     if cancel.load(Ordering::Relaxed) {
+        if !follow_up_queued(app, folder_id) {
+            mark_stopped(app, folder_id);
+            emit_changed(app);
+        }
         return;
     }
     // An indexing run keeps the embedding server where it is: a change of
@@ -256,6 +272,13 @@ async fn run_job(app: &AppHandle, folder_id: i64, force: bool, cancel: Arc<Atomi
         return; // removed in the meantime
     };
 
+    if cancel.load(Ordering::Relaxed) {
+        if !follow_up_queued(app, folder_id) {
+            mark_stopped(app, folder_id);
+            emit_changed(app);
+        }
+        return;
+    }
     let Some(target) = embed_target(app) else {
         set_status(app, folder_id, "pending");
         set_note(app, folder_id, None);
@@ -284,6 +307,13 @@ async fn run_job(app: &AppHandle, folder_id: i64, force: bool, cancel: Arc<Atomi
             emit_changed(app);
             return;
         }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        if !follow_up_queued(app, folder_id) {
+            mark_stopped(app, folder_id);
+            emit_changed(app);
+        }
+        return;
     }
     set_status(app, folder_id, "indexing");
     set_error(app, folder_id, None);
@@ -315,7 +345,13 @@ async fn run_job(app: &AppHandle, folder_id: i64, force: bool, cancel: Arc<Atomi
         .remove(&folder_id);
 
     match result {
-        Ok(summary) if summary.cancelled => set_status(app, folder_id, "pending"),
+        Ok(summary) if summary.cancelled => {
+            if follow_up_queued(app, folder_id) {
+                set_status(app, folder_id, "pending");
+            } else {
+                mark_stopped(app, folder_id);
+            }
+        }
         Ok(summary) => {
             set_status(app, folder_id, "ready");
             set_error(app, folder_id, None);
@@ -354,7 +390,10 @@ fn run_note(failed: u32, partial: u32, unscanned: u32) -> Option<String> {
 
 #[cfg(test)]
 mod note_tests {
-    use super::{needs_resuming, run_note};
+    use super::{
+        auto_index_on_embed_ready, left_alone_until_rebuild, needs_resuming, run_note,
+        should_reindex_after_picture_change, status_after_user_cancel,
+    };
 
     #[test]
     fn only_unfinished_folders_are_resumed() {
@@ -362,9 +401,90 @@ mod note_tests {
             assert!(needs_resuming(status), "{status}");
         }
         // 'idle' is an index the user deleted on purpose.
-        for status in ["ready", "idle"] {
+        // 'stopped' is indexing the user cancelled on purpose.
+        for status in ["ready", "idle", "stopped"] {
             assert!(!needs_resuming(status), "{status}");
         }
+    }
+
+    #[test]
+    fn a_cancelled_folder_is_not_resumed() {
+        assert_eq!(status_after_user_cancel(), "stopped");
+        assert!(left_alone_until_rebuild("stopped"));
+        assert!(left_alone_until_rebuild("idle"));
+        assert!(!left_alone_until_rebuild("pending"));
+        assert!(!needs_resuming(status_after_user_cancel()));
+        assert!(!auto_index_on_embed_ready(status_after_user_cancel()));
+
+        let path = std::env::temp_dir().join(format!(
+            "loft-cancel-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = crate::store::Store::open(&path).unwrap();
+        let folder = store.add_folder("/docs").unwrap();
+        store.set_folder_status(folder, "pending").unwrap();
+        // Stop works even after the worker has retired: persist the cancelled
+        // status, then treat that folder as finished for resume / embed-ready.
+        store
+            .set_folder_status(folder, status_after_user_cancel())
+            .unwrap();
+        let row = store.folder(folder).unwrap().unwrap();
+        assert_eq!(row.status, "stopped");
+        assert!(!needs_resuming(&row.status));
+        assert!(!auto_index_on_embed_ready(&row.status));
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_stopped_folder_is_not_restarted_by_pictures_or_a_model_change() {
+        assert!(!should_reindex_after_picture_change("stopped"));
+        assert!(!should_reindex_after_picture_change("idle"));
+        assert!(should_reindex_after_picture_change("ready"));
+        assert!(should_reindex_after_picture_change("pending"));
+
+        let path = std::env::temp_dir().join(format!(
+            "loft-stopped-model-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut store = crate::store::Store::open(&path).unwrap();
+        store.ensure_embedding_space("model-a", 2).unwrap();
+        let stopped = store.add_folder("/stopped").unwrap();
+        let ready = store.add_folder("/ready").unwrap();
+        store.set_folder_status(stopped, "stopped").unwrap();
+        store.set_folder_status(ready, "ready").unwrap();
+
+        assert!(store.ensure_embedding_space("model-b", 4).unwrap());
+        let stopped_row = store.folder(stopped).unwrap().unwrap();
+        let ready_row = store.folder(ready).unwrap().unwrap();
+        assert_eq!(stopped_row.status, "stopped");
+        assert_eq!(ready_row.status, "pending");
+        assert!(!auto_index_on_embed_ready(&stopped_row.status));
+        assert!(auto_index_on_embed_ready(&ready_row.status));
+        assert!(!should_reindex_after_picture_change(&stopped_row.status));
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn source_tree_includes_sample_docs() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("sample-docs");
+        assert!(path.is_dir(), "sample-docs is packaged from the repository root");
+        assert!(super::first_existing_dir([path]).is_some());
     }
 
     #[test]
@@ -447,8 +567,9 @@ pub fn spawn_debouncer(app: AppHandle, mut rx: UnboundedReceiver<i64>) {
                     let folder = state.store.lock().unwrap().folder(folder_id).ok().flatten();
                     folder.map(|f| f.status)
                 };
-                // 'idle' = the user deleted this index; don't rebuild it behind their back.
-                if matches!(status.as_deref(), Some(s) if s != "idle") {
+                // 'idle' / 'stopped' = the user deleted the index or stopped
+                // indexing; don't rebuild it behind their back.
+                if matches!(status.as_deref(), Some(s) if !left_alone_until_rebuild(s)) {
                     request_index(&app, folder_id, false);
                 }
             }
@@ -499,7 +620,7 @@ pub async fn on_embed_ready(app: AppHandle) -> bool {
         if !watching {
             start_watcher(&app, folder.id, &folder.path);
         }
-        if folder.status != "idle" {
+        if auto_index_on_embed_ready(&folder.status) {
             request_index(&app, folder.id, false);
         }
     }
@@ -511,7 +632,7 @@ pub async fn on_embed_ready(app: AppHandle) -> bool {
 /// was already built with: after a crash and restart, or a change of device.
 /// The index itself is fine, but a run that the server's stopping cut short
 /// left its folder in `error` (or `pending`, or `indexing`), and nothing else
-/// would start it again. Folders that are `ready` or `idle` are left alone.
+/// would start it again. Folders that are `ready`, `idle`, or `stopped` are left alone.
 pub fn resume_interrupted(app: &AppHandle) {
     let folders = {
         let state = app.state::<AppState>();
@@ -544,6 +665,28 @@ pub fn resume_interrupted(app: &AppHandle) {
 /// True for a folder whose last run did not finish.
 fn needs_resuming(status: &str) -> bool {
     matches!(status, "error" | "pending" | "indexing")
+}
+
+/// Status stored when the user stops indexing.
+fn status_after_user_cancel() -> &'static str {
+    "stopped"
+}
+
+/// Folders the user deleted the index of, or stopped, stay put until Rebuild.
+fn left_alone_until_rebuild(status: &str) -> bool {
+    matches!(status, "idle" | "stopped")
+}
+
+/// App start / embed-ready indexing skips folders the user left alone.
+/// A model change resets the vector table but leaves stopped folders stopped.
+fn auto_index_on_embed_ready(status: &str) -> bool {
+    status != "idle" && status != "stopped"
+}
+
+/// Picture-description changes re-read indexed pictures, except in folders
+/// the user deleted the index of or stopped.
+fn should_reindex_after_picture_change(status: &str) -> bool {
+    !left_alone_until_rebuild(status)
 }
 
 // ------------------------------ commands ---------------------------------
@@ -612,7 +755,7 @@ pub struct AddDocumentsResult {
     pub added: Vec<String>,
     /// Files already in the library (same content): nothing to do.
     pub duplicates: Vec<String>,
-    /// Files copied but not indexed — no parser handles this type.
+    /// Files copied but excluded by the indexer's file filters.
     pub stored_only: Vec<String>,
     /// Folders added in place as their own watched folders.
     pub folders_added: Vec<String>,
@@ -627,7 +770,7 @@ fn file_name(path: &Path) -> String {
 /// A loose file copied into the library, or recognised as already there.
 enum Copied {
     /// Newly written at this path.
-    New(PathBuf),
+    New(PathBuf, u64),
     /// The same content is already in the library (a no-op).
     Duplicate,
 }
@@ -637,18 +780,50 @@ enum Copied {
 /// by suffixing " (2)", " (3)", …
 fn copy_into_library(library: &Path, src: &Path) -> Result<Copied, String> {
     let name = src.file_name().ok_or("that file has no name")?;
-    let bytes = std::fs::read(src).map_err(|e| format!("read failed: {e}"))?;
-    let hash = blake3::hash(&bytes);
+    // A loose ignore file must never change which other library documents
+    // are searchable. Keep the copy hidden under an inert name.
+    let mut name = name.to_os_string();
+    if matches!(name.to_ascii_lowercase().to_str(), Some(".ignore" | ".gitignore")) {
+        name.push(".txt");
+    }
+    let name = Path::new(&name);
+    // A concurrent drop must not compare against a half-written copy.
+    static COPYING: Mutex<()> = Mutex::new(());
+    let _guard = COPYING.lock().map_err(|_| "library copy interrupted")?;
+    let mut source = std::fs::File::open(src).map_err(|e| format!("read failed: {e}"))?;
+    let mut hash = None;
 
-    let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = src.extension().map(|e| e.to_string_lossy().into_owned());
+    let stem = name.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = name.extension().map(|e| e.to_string_lossy().into_owned());
 
     let mut candidate = library.join(name);
     let mut n = 1u32;
     loop {
-        match std::fs::read(&candidate) {
-            Ok(existing) => {
-                if blake3::hash(&existing) == hash {
+        match std::fs::File::create_new(&candidate) {
+            Ok(mut output) => {
+                // Stream even unsupported and oversized drops with bounded memory.
+                return match std::io::copy(&mut source, &mut output) {
+                    Ok(size) => Ok(Copied::New(candidate, size)),
+                    Err(e) => {
+                        drop(output);
+                        let _ = std::fs::remove_file(&candidate);
+                        Err(format!("copy failed: {e}"))
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let digest = |path: &Path| {
+                    let mut hasher = blake3::Hasher::new();
+                    std::fs::File::open(path)
+                        .and_then(|file| hasher.update_reader(file))
+                        .map(|h| h.finalize())
+                        .map_err(|e| format!("cannot check {}: {e}", path.display()))
+                };
+                let original = match hash {
+                    Some(value) => value,
+                    None => *hash.insert(digest(src)?),
+                };
+                if digest(&candidate)? == original {
                     return Ok(Copied::Duplicate); // already have this exact file
                 }
                 // Name taken by different content: try the next suffix.
@@ -659,12 +834,9 @@ fn copy_into_library(library: &Path, src: &Path) -> Result<Copied, String> {
                 };
                 candidate = library.join(next);
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(e) => return Err(format!("cannot check {}: {e}", candidate.display())),
         }
     }
-    std::fs::write(&candidate, &bytes).map_err(|e| format!("copy failed: {e}"))?;
-    Ok(Copied::New(candidate))
 }
 
 /// Register `path` as its own watched folder (used when a folder is dropped:
@@ -709,11 +881,37 @@ fn ensure_library(app: &AppHandle) -> Result<i64, String> {
 /// the existing pipeline does the indexing.
 #[tauri::command]
 pub async fn add_documents(app: AppHandle, paths: Vec<String>) -> Result<AddDocumentsResult, String> {
-    let library_id = ensure_library(&app)?;
-    let library_dir = app.state::<AppState>().library_dir.clone();
+    // Copying and hashing large drops must not block the async index workers.
+    let worker = app.clone();
+    let (result, library_id) = tokio::task::spawn_blocking(move || {
+        let library_dir = worker.state::<AppState>().library_dir.clone();
+        process_drop(
+            paths,
+            &library_dir,
+            || ensure_library(&worker),
+            |path| add_watched_folder(&worker, path),
+        )
+    })
+    .await
+    .map_err(|e| format!("drop processing failed: {e}"))?;
+    // A duplicate may have lost its index after Delete Index or Remove Folder.
+    // An incremental scan skips files that are already up to date.
+    if let Some(id) = library_id {
+        request_index(&app, id, false);
+    }
+    emit_changed(&app);
+    Ok(result)
+}
 
+fn process_drop(
+    paths: Vec<String>,
+    library_dir: &Path,
+    ensure: impl Fn() -> Result<i64, String>,
+    watch: impl Fn(&Path) -> Result<String, String>,
+) -> (AddDocumentsResult, Option<i64>) {
     let mut result = AddDocumentsResult::default();
-    let mut copied_any = false;
+    let library = std::cell::OnceCell::new();
+    let mut index = None;
 
     for raw in paths {
         let src = PathBuf::from(&raw);
@@ -726,34 +924,81 @@ pub async fn add_documents(app: AppHandle, paths: Vec<String>) -> Result<AddDocu
             }
         };
         if meta.is_dir() {
-            match add_watched_folder(&app, &src) {
+            match watch(&src) {
                 Ok(folder) => result.folders_added.push(folder),
                 Err(e) => result.failed.push(format!("{name}: {e}")),
             }
             continue;
         }
-        match copy_into_library(&library_dir, &src) {
-            Ok(Copied::New(dest)) => {
-                copied_any = true;
+        if !meta.is_file() {
+            result.failed.push(format!("{name}: not a regular file"));
+            continue;
+        }
+        let id = match library.get_or_init(&ensure) {
+            Ok(id) => *id,
+            Err(e) => {
+                result.failed.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        match copy_into_library(library_dir, &src) {
+            Ok(Copied::New(dest, size)) => {
+                index = Some(id);
                 let dest_name = file_name(&dest);
-                if crate::parse::kind_for(&dest).is_some() {
+                if indexer::indexable_kind(&dest, size).is_some() {
                     result.added.push(dest_name);
                 } else {
                     result.stored_only.push(dest_name);
                 }
             }
-            Ok(Copied::Duplicate) => result.duplicates.push(name),
+            Ok(Copied::Duplicate) => {
+                index = Some(id);
+                result.duplicates.push(name);
+            }
             Err(e) => result.failed.push(format!("{name}: {e}")),
         }
     }
 
-    // Index the library now so the new files are searchable immediately. (The
-    // watcher would also notice them, but this is instant and explicit.)
-    if copied_any {
-        request_index(&app, library_id, false);
+    (result, index)
+}
+
+#[test]
+fn drop_routes_folders_and_rechecks_existing_library_files() {
+    let root = std::env::temp_dir().join(format!("loft-drop-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let library = root.join("Library");
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    let (folders, job) = process_drop(
+        vec![path(&root)], &library, || panic!("folder-only drop"), |p| Ok(file_name(p)),
+    );
+    assert_eq!(folders.folders_added, vec![file_name(&root)]);
+    assert_eq!(job, None);
+
+    std::fs::create_dir(&library).unwrap();
+    let note = root.join("note.txt");
+    let empty = root.join("empty.txt");
+    std::fs::write(&note, "first").unwrap();
+    std::fs::write(&empty, "").unwrap();
+    let run = |paths| process_drop(paths, &library, || Ok(7), |_| panic!("unexpected folder"));
+    let (files, job) = run(vec![path(&note), path(&empty)]);
+    assert_eq!(files.added, ["note.txt"]);
+    assert_eq!(files.stored_only, ["empty.txt"]);
+    assert_eq!(job, Some(7));
+    let (repeat, job) = run(vec![path(&note)]);
+    assert_eq!(repeat.duplicates, ["note.txt"]);
+    assert_eq!(job, Some(7));
+    std::fs::write(&note, "second").unwrap();
+    assert_eq!(run(vec![path(&note)]).0.added, ["note (2).txt"]);
+    let rules_dir = root.join("drop-rules");
+    std::fs::create_dir(&rules_dir).unwrap();
+    for name in [".ignore", ".gitignore"] {
+        let rules = rules_dir.join(name);
+        std::fs::write(&rules, "*.txt").unwrap();
+        assert_eq!(run(vec![path(&rules)]).0.stored_only, [format!("{name}.txt")]);
+        assert!(!library.join(name).exists());
     }
-    emit_changed(&app);
-    Ok(result)
+    assert_eq!(indexer::walk(&library).files.len(), 2);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tauri::command]
@@ -808,46 +1053,56 @@ pub async fn remove_folder(app: AppHandle, id: String) -> Result<(), String> {
 pub fn cancel_index(app: AppHandle, id: String) -> Result<(), String> {
     let folder_id = parse_id(&id)?;
     cancel_folder(&app, folder_id);
+    let status = {
+        let state = app.state::<AppState>();
+        let row = state.store.lock().unwrap().folder(folder_id).ok().flatten();
+        row.map(|folder| folder.status)
+    };
+    // Persist even when the worker has already retired and left the folder pending.
+    if matches!(status.as_deref(), Some("indexing" | "pending")) {
+        mark_stopped(&app, folder_id);
+    }
     emit_changed(&app);
     Ok(())
 }
 
+fn first_existing_dir(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|path| path.is_dir())
+}
+
 /// Where the bundled `sample-docs` folder is, if this build can see it.
-fn sample_docs_dir() -> Option<PathBuf> {
-    let from_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn sample_docs_dir(app: &AppHandle) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        candidates.push(resource_dir.join("sample-docs"));
+    }
+    if let Some(path) = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .map(|p| p.join("sample-docs"));
-    if let Some(path) = from_source {
-        if path.is_dir() {
-            return Some(path);
-        }
+        .map(|p| p.join("sample-docs"))
+    {
+        candidates.push(path);
     }
     if let Ok(mut exe) = std::env::current_exe() {
         exe.pop();
-        let beside = exe.join("sample-docs");
-        if beside.is_dir() {
-            return Some(beside);
-        }
+        candidates.push(exe.join("sample-docs"));
+        candidates.push(exe.join("resources").join("sample-docs"));
         // macOS .app: Contents/MacOS → Resources/sample-docs
         if let Some(contents) = exe.parent() {
-            let resources = contents.join("Resources").join("sample-docs");
-            if resources.is_dir() {
-                return Some(resources);
-            }
+            candidates.push(contents.join("Resources").join("sample-docs"));
         }
     }
-    None
+    first_existing_dir(candidates)
 }
 
 #[tauri::command]
-pub fn sample_docs_available() -> bool {
-    sample_docs_dir().is_some()
+pub fn sample_docs_available(app: AppHandle) -> bool {
+    sample_docs_dir(&app).is_some()
 }
 
-/// Add the bundled sample-docs folder (dev / local builds) and index it.
+/// Add the bundled sample-docs folder and index it.
 #[tauri::command]
 pub fn add_sample_docs(app: AppHandle) -> Result<FolderInfo, String> {
-    let path = sample_docs_dir().ok_or_else(|| "sample-docs is not available in this build.".to_string())?;
+    let path = sample_docs_dir(&app).ok_or_else(|| "sample-docs is not available in this build.".to_string())?;
     let path = path.to_string_lossy().into_owned();
     let (folder_id, info) = {
         let state = app.state::<AppState>();

@@ -87,6 +87,8 @@
         return `${f.fileCount} files · ${f.chunkCount} chunks · watching`;
       case "pending":
         return "Waiting to index…";
+      case "stopped":
+        return "Indexing stopped";
       case "error":
         return f.error ?? "Error";
       default:
@@ -145,7 +147,7 @@
               </div>
             {/if}
           {/if}
-          {#if f.error && f.status === "error"}<div class="note note-error">{f.error}</div>{/if}
+          {#if f.error && f.status !== "error"}<div class="note">{f.error}</div>{/if}
           {#if f.note}<div class="note note-info">{f.note}</div>{/if}
           {#if confirming?.id === f.id}
             <div class="confirm" role="alertdialog" aria-label={confirmLabel(confirming.action)}>
@@ -336,6 +338,7 @@
   .note {
     font-size: 11.5px;
     line-height: 1.4;
+    color: var(--warn);
     margin-top: 4px;
   }
   .note-info {

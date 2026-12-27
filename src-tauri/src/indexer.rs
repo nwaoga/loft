@@ -192,6 +192,18 @@ fn gone<'a>(known: &'a [String], scan: &Scan) -> Vec<&'a str> {
         .collect()
 }
 
+/// File-level checks shared by the walker and desktop drop feedback.
+pub fn indexable_kind(path: &Path, size: u64) -> Option<Kind> {
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    if name.starts_with('.') || name.starts_with("~$") || name.ends_with(".min.js")
+        || SKIP_FILES.contains(&name.as_str())
+    {
+        return None;
+    }
+    let kind = parse::kind_for(path)?;
+    (size > 0 && size <= kind.max_bytes()).then_some(kind)
+}
+
 /// Every indexable file under `root`, honouring .gitignore, skipping hidden
 /// files, dependency/build folders, lock files and oversized files.
 pub fn walk(root: &Path) -> Scan {
@@ -230,13 +242,6 @@ pub fn walk(root: &Path) -> Scan {
             continue;
         }
         let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name.starts_with("~$") || name.ends_with(".min.js") || SKIP_FILES.contains(&name.as_str()) {
-            continue;
-        }
-        let Some(kind) = parse::kind_for(path) else {
-            continue;
-        };
         let size = match entry.metadata() {
             Ok(meta) => meta.len(),
             Err(_) => {
@@ -244,10 +249,9 @@ pub fn walk(root: &Path) -> Scan {
                 continue;
             }
         };
-        if size == 0 || size > kind.max_bytes() {
-            continue;
+        if let Some(kind) = indexable_kind(path, size) {
+            scan.files.push((path.to_path_buf(), kind));
         }
-        scan.files.push((path.to_path_buf(), kind));
     }
     scan.files.sort_by(|a, b| a.0.cmp(&b.0));
     scan

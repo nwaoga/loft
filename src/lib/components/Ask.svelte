@@ -2,8 +2,8 @@
   import { onMount, tick } from "svelte";
   import { addSampleDocs, ask, cancelAsk, getConversation, importConversation, openSource, sampleDocsAvailable } from "../api";
   import { ui, drop, type Tab } from "../state.svelte";
-  import type { AskStats, Conversation, MessageStatus, SavedMessage, Source } from "../types";
-  import { fileTag } from "../format";
+  import type { AskStats, Conversation, FolderInfo, MessageStatus, SavedMessage, Source } from "../types";
+  import { basename, fileTag } from "../format";
   import { renderMarkdown } from "../markdown";
   import { chatOptions, answerOptions, chatOptionsChanged } from "../chat-options.svelte";
   import Icon from "./Icon.svelte";
@@ -13,11 +13,19 @@
   let {
     ready = true,
     hint = null,
+    folders = null,
   }: {
     ready?: boolean;
     /** What still has to happen before answers work, and the tab that fixes it. */
     hint?: { text: string; tab?: Tab } | null;
+    folders?: FolderInfo[] | null;
   } = $props();
+
+  function isSampleDocs(path: string): boolean {
+    return path.replace(/\\/g, "/").endsWith("/sample-docs") || basename(path) === "sample-docs";
+  }
+
+  const sampleAlreadyAdded = $derived((folders ?? []).some((f) => isSampleDocs(f.path)));
 
   /** One question and its answer, as shown in the conversation. */
   interface TurnView {
@@ -594,7 +602,7 @@
           {@const tab = hint.tab}
           <div class="hint-actions">
             <button onclick={() => (ui.tab = tab)}>Open {tab === "settings" ? "Settings" : "Folders"}</button>
-            {#if tab === "folders" && sampleAvailable}
+            {#if tab === "folders" && sampleAvailable && !sampleAlreadyAdded}
               <button class="secondary" disabled={sampleBusy} onclick={trySampleDocs}>
                 {sampleBusy ? "Adding…" : "Try sample-docs"}
               </button>

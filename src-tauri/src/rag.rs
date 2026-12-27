@@ -34,8 +34,8 @@ pub const TOP_K: usize = 6;
 /// hold the answer. Nomic's floor applied to EmbeddingGemma threw away most
 /// answerable questions. BGE-M3 was measured the same way on `sample-docs`
 /// (dense FlagEmbedding / BAAI/bge-m3); a GGUF/`llama-server` re-check is
-/// still worth doing. The default `MIN_SCORE` of 0.45 would have dropped
-/// answerable hits that scored 0.45–0.48.
+/// still worth doing. `select_context` keeps scores at or above the floor, so
+/// the default `MIN_SCORE` of 0.45 would have dropped answerable hits below 0.45.
 pub const MIN_SCORE: f32 = 0.45;
 /// How many chunks to pull by keyword, next to the nearest by meaning: the
 /// ones holding a name, number or code from the question as written.

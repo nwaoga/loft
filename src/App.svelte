@@ -13,6 +13,7 @@
     startWindowDrag,
     onFileDrop,
     addDocuments,
+    sampleDocsAvailable,
   } from "./lib/api";
   import type { AddDocumentsResult } from "./lib/types";
   import { windowStyle, windowMoved } from "./lib/window-style.svelte";
@@ -26,6 +27,7 @@
 
   let runtime = $state<RuntimeStatus | null>(null);
   let folders = $state<FolderInfo[] | null>(null);
+  let sampleAvailable = $state(false);
 
   // Settings (the gear) and Usage are views of their own, opened from the
   // header; leaving one returns to the tab that was open before.
@@ -57,6 +59,7 @@
     const cleanups: Array<() => void> = [];
 
     getRuntimeStatus().then((s) => (runtime = s));
+    sampleDocsAvailable().then((ok) => (sampleAvailable = ok));
 
     // Live runtime status + hotkey toggle from the Rust backend.
     onRuntimeStatus((s) => (runtime = s)).then((un) => cleanups.push(un));
@@ -154,11 +157,11 @@
     const n = (list: string[], one: (name: string) => string, many: (count: number) => string) =>
       list.length === 1 ? one(list[0]) : many(list.length);
     const parts: string[] = [];
-    if (r.added.length) parts.push(n(r.added, (f) => `Added ${f} — ask away.`, (c) => `Added ${c} files — ask away.`));
+    if (r.added.length) parts.push(n(r.added, (f) => `Queued ${f} for indexing.`, (c) => `Queued ${c} files for indexing.`));
     if (r.foldersAdded.length)
       parts.push(n(r.foldersAdded, (f) => `Added folder ${f}.`, (c) => `Added ${c} folders.`));
     if (r.storedOnly.length)
-      parts.push(n(r.storedOnly, (f) => `Kept ${f} (that type can't be indexed).`, (c) => `Kept ${c} files that can't be indexed.`));
+      parts.push(n(r.storedOnly, (f) => `Kept ${f} without indexing it.`, (c) => `Kept ${c} files without indexing them.`));
     if (r.duplicates.length)
       parts.push(n(r.duplicates, (f) => `${f} was already in Loft.`, (c) => `${c} were already in Loft.`));
     if (r.failed.length) parts.push(n(r.failed, () => `One item couldn't be added.`, (c) => `${c} items couldn't be added.`));
@@ -218,7 +221,12 @@
     }
     if (!ready) return { text: "Loading the models…" };
     if (folders && folders.length === 0) {
-      return { text: "No folders yet. Add one, try sample-docs, or drop files onto the window.", tab: "folders" };
+      return {
+        text: sampleAvailable
+          ? "No folders yet. Add one, try sample-docs, or drop files onto the window."
+          : "No folders yet. Add one, or drop files onto the window.",
+        tab: "folders",
+      };
     }
     if (folders && folders.every((f) => f.chunkCount === 0)) {
       return indexing
@@ -300,7 +308,7 @@
 
         <div class="body scroll">
           <!-- All three stay mounted, so an answer survives a look at another tab. -->
-          <div class="tab-content fill" class:shown={ui.tab === "ask"}><Ask {ready} hint={askHint} /></div>
+          <div class="tab-content fill" class:shown={ui.tab === "ask"}><Ask {ready} hint={askHint} {folders} /></div>
           <div class="tab-content" class:shown={ui.tab === "folders"}><Folders /></div>
           <div class="tab-content" class:shown={ui.tab === "settings"}><Settings /></div>
           <div class="tab-content" class:shown={ui.tab === "usage"}><Usage /></div>
