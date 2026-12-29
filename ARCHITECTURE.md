@@ -166,6 +166,9 @@ walk ─► parse ─► chunk ─► embed ─► store
 - **Chunk**: up to 1,600 characters with 200 of overlap, split at paragraph boundaries; each
   chunk keeps its page, slide or sheet number.
 - **Embed**: 16 chunks per request; the file name is prepended to give the vector context.
+  The embedding server runs with a 2,048-token batch (`--ubatch-size`; llama-server's
+  default of 512 is too small for dense text such as CSV). A chunk it refuses is halved
+  until the pieces fit; if that fails, its first 600 bytes are tried, then it is dropped.
   At most 2,000 chunks per file (`MAX_CHUNKS_PER_FILE`, about 3 MB of text): a data export
   can be far larger (a 6 MB spreadsheet of orders made 40,000 chunks and kept a run on one
   file for many minutes), so only its first part is indexed, the log says so, and the folder

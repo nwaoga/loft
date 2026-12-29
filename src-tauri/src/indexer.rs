@@ -321,8 +321,72 @@ async fn embed_or_stop(port: u16, inputs: &[String]) -> Result<Option<Vec<Vec<f3
     }
 }
 
+/// A refused chunk shorter than this many bytes is not halved again. A piece
+/// this short fits in a 512-token batch even at one token per byte.
+const MIN_SPLIT: usize = 300;
+
+/// Cut `text` in two near its middle, at a line break or a space where there
+/// is one. `None` when it is too short to be worth cutting.
+fn halve(text: &str) -> Option<(&str, &str)> {
+    if text.len() < MIN_SPLIT {
+        return None;
+    }
+    let middle = truncate_chars(text, text.len() / 2).len();
+    // Look for a natural break in the middle half only.
+    let from = truncate_chars(text, text.len() / 4).len();
+    let to = truncate_chars(text, text.len() - text.len() / 4).len();
+    let nearest = |is_break: fn(char) -> bool| {
+        text[from..to]
+            .char_indices()
+            .filter(|&(_, c)| is_break(c))
+            .map(|(i, _)| from + i)
+            .min_by_key(|&i| i.abs_diff(middle))
+    };
+    let cut = |at: usize| {
+        let (head, tail) = (text[..at].trim(), text[at..].trim());
+        (!head.is_empty() && !tail.is_empty()).then_some((head, tail))
+    };
+    nearest(|c| c == '\n')
+        .or_else(|| nearest(char::is_whitespace))
+        .and_then(cut)
+        .or_else(|| cut(middle))
+}
+
+/// Embed a chunk the server refused by halving it until every piece is
+/// accepted. Each piece keeps only the text its vector was made from.
+/// `Ok(None)` when even a small piece is refused: length is then unlikely to
+/// be the trouble.
+async fn embed_in_pieces(
+    embed: &EmbedTarget,
+    file_name: &str,
+    text: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<(String, Vec<f32>)>>, FileError> {
+    let Some((head, tail)) = halve(text) else {
+        return Ok(None);
+    };
+    let mut pieces = Vec::new();
+    let mut todo = vec![tail, head]; // the next piece is last
+    while let Some(piece) = todo.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FileError::Cancelled);
+        }
+        let input = [embed_input(embed, file_name, piece)];
+        if let Some(vector) = embed_or_stop(embed.port, &input).await?.and_then(|mut v| v.pop()) {
+            pieces.push((piece.to_string(), vector));
+            continue;
+        }
+        let Some((head, tail)) = halve(piece) else {
+            return Ok(None);
+        };
+        todo.extend([tail, head]);
+    }
+    Ok(Some(pieces))
+}
+
 /// Embed a file's chunks in batches. A chunk the server rejects (e.g. too many
-/// tokens) is retried alone, then truncated, then dropped — the rest survive.
+/// tokens) is retried alone, then split into smaller chunks. If that does not
+/// help it is truncated, then dropped — the rest survive.
 /// Only a refusal drops a chunk: when the server stops answering, the file is
 /// not stored at all, so it cannot be left half-indexed and then skipped as
 /// unchanged for ever after.
@@ -362,6 +426,13 @@ async fn embed_chunks(
                     let whole = [embed_input(embed, file_name, &chunk.text)];
                     let mut result = embed_or_stop(embed.port, &whole).await?;
                     if result.is_none() {
+                        if let Some(pieces) = embed_in_pieces(embed, file_name, &chunk.text, cancel).await? {
+                            for (text, vector) in pieces {
+                                kept.push(ChunkInput { text, page: chunk.page });
+                                vectors.push(vector);
+                            }
+                            continue;
+                        }
                         let shorter = [embed_input(embed, file_name, truncate_chars(&chunk.text, 600))];
                         result = embed_or_stop(embed.port, &shorter).await?;
                     }
@@ -877,6 +948,130 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rows of single digits: about one token per byte for the tokenizer.
+    fn dense_csv(rows: usize) -> String {
+        (0..rows)
+            .map(|i| format!("{i},{},{},{},{},{},{}\n", i % 7, (i * 3) % 10, (i * 7) % 10, i % 5, (i * 9) % 10, (i * 13) % 100))
+            .collect()
+    }
+
+    #[test]
+    fn halving_keeps_all_the_text() {
+        assert_eq!(halve("too short to cut"), None);
+        let csv = dense_csv(100);
+        let (head, tail) = halve(csv.trim()).unwrap();
+        assert_eq!(format!("{head}\n{tail}"), csv.trim(), "cut at a line break");
+        // No break at all: cut on a character boundary.
+        let unbroken = "語".repeat(300);
+        let (head, tail) = halve(&unbroken).unwrap();
+        assert_eq!(format!("{head}{tail}"), unbroken);
+    }
+
+    /// Text too dense for the server's batch is stored as smaller chunks, each
+    /// with the vector of its own text, and none of it is lost.
+    #[tokio::test]
+    async fn a_chunk_too_long_for_the_batch_is_split() {
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = sent.clone();
+        let port = fake_server(Arc::new(move |path, body| {
+            if path == "/health" {
+                return Some((200, "{}".into()));
+            }
+            let request: serde_json::Value = serde_json::from_str(body).unwrap();
+            let inputs: Vec<String> = request["input"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+            if inputs.iter().any(|input| input.len() > 512) {
+                return Some((500, r#"{"error":{"message":"input (1500 tokens) is too large to process."}}"#.into()));
+            }
+            log.lock().unwrap().extend(inputs);
+            Some((200, vectors_for(body)))
+        }));
+        let embed = EmbedTarget { port, doc_prefix: String::new() };
+        let text = dense_csv(100).trim().to_string();
+        assert!(text.len() > 1400 && text.len() <= CHUNK_MAX, "{}", text.len());
+        let chunks = vec![
+            ChunkInput { text: "short enough".into(), page: Some(1) },
+            ChunkInput { text: text.clone(), page: Some(2) },
+        ];
+        let (kept, vectors) = embed_chunks(&embed, "data.csv", chunks, &AtomicBool::new(false), &mut |_, _| {})
+            .await
+            .unwrap_or_else(|_| panic!("embedding failed"));
+
+        assert_eq!(kept.len(), vectors.len());
+        assert_eq!(kept[0].text, "short enough");
+        let pieces = &kept[1..];
+        assert!(pieces.len() >= 4, "{} pieces", pieces.len());
+        assert!(pieces.iter().all(|c| c.page == Some(2)));
+        let joined = pieces.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert_eq!(joined, text, "every row is kept, in order");
+        let expected: Vec<String> = kept.iter().map(|c| embed_input(&embed, "data.csv", &c.text)).collect();
+        assert_eq!(*sent.lock().unwrap(), expected, "each vector is of the text stored with it");
+    }
+
+    /// Dense text against the real embedding servers: a whole chunk fits in
+    /// the batch they are started with, and with llama-server's default
+    /// 512-token batch the same text is split and kept.
+    ///   cargo test --lib indexer::tests::dense_text_is_embedded_whole -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "requires an embedding model + bundled llama-server"]
+    async fn dense_text_is_embedded_whole() {
+        use crate::runtime::{wait_healthy, Runtime, ServerKind};
+        let models = PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("com.loft.desktop").join("models");
+        let text = dense_csv(1500);
+        let expected = crate::chunk::split_text(&text, CHUNK_MAX, CHUNK_OVERLAP).len() as u32;
+        let dir = temp_dir("dense");
+        std::fs::write(dir.join("readings.csv"), &text).unwrap();
+        let too_large = |log: Vec<String>| log.iter().filter(|l| l.contains("too large")).cloned().collect::<Vec<_>>();
+
+        for (file, id, ctx, prefix) in [
+            ("nomic-embed-text-v1.5.f16.gguf", "nomic-embed-text-v1.5", 8192, "search_document: "),
+            ("embeddinggemma-300M-Q8_0.gguf", "embeddinggemma-300m", 2048, "title: none | text: "),
+        ] {
+            let model = models.join(file);
+            if !model.exists() {
+                eprintln!("skip: model not found at {}", model.display());
+                continue;
+            }
+            let mut rt = Runtime::new();
+            let port = rt.spawn(ServerKind::Embed, &model, id, ctx).expect("spawn embed server");
+            assert!(wait_healthy(port, Duration::from_secs(60)).await);
+            let db = std::env::temp_dir().join(format!("loft-idx-dense-{}.db", std::process::id()));
+            let _ = std::fs::remove_file(&db);
+            let store = Arc::new(Mutex::new(Store::open(&db).unwrap()));
+            let dim = crate::embed::embed_one(port, "probe").await.unwrap().len();
+            store.lock().unwrap().ensure_embedding_space(id, dim).unwrap();
+            let folder = store.lock().unwrap().add_folder(&path_str(&dir)).unwrap();
+            let index = |port| {
+                let embed = EmbedTarget { port, doc_prefix: prefix.into() };
+                index_folder(store.clone(), folder, dir.clone(), embed, Arc::new(AtomicBool::new(false)), |_| {})
+            };
+
+            let summary = index(port).await.unwrap();
+            let refused = too_large(rt.log_tail_of(ServerKind::Embed, 300));
+            eprintln!("{id}: {summary:?}, {} refusals in the log", refused.len());
+            assert!(refused.is_empty(), "{refused:?}");
+            assert_eq!((summary.indexed, summary.failed, summary.chunks), (1, 0, expected));
+
+            // The same model with the default batch size.
+            let resolved = rt.resolved_of(ServerKind::Embed).unwrap();
+            rt.stop(ServerKind::Embed);
+            let small = rt.start(&model, id, ctx, &resolved, &["--embeddings"]).expect("spawn embed server");
+            assert!(wait_healthy(small.port, Duration::from_secs(60)).await);
+            store.lock().unwrap().delete_folder_index(folder).unwrap();
+            let summary = index(small.port).await.unwrap();
+            eprintln!("{id} with the default batch: {summary:?}");
+            assert_eq!((summary.indexed, summary.failed), (1, 0));
+            assert!(summary.chunks > expected, "the chunks were split");
+            let q = crate::embed::embed_one(small.port, "probe").await.unwrap();
+            let hits = store.lock().unwrap().search(&q, summary.chunks as usize).unwrap();
+            let last_row = text.trim().lines().last().unwrap();
+            assert!(hits.iter().any(|h| h.text.ends_with(last_row)), "the last row is kept");
+
+            drop(store);
+            let _ = std::fs::remove_file(&db);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

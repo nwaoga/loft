@@ -209,16 +209,38 @@ impl Store {
     /// Forget every indexed file of one kind ("image", "pdf"…), so the next
     /// scan reads them again. Returns how many.
     pub fn forget_kind(&mut self, kind: &str) -> Result<usize, String> {
+        self.forget_kind_where(kind, None)
+    }
+
+    /// Forget indexed files of one kind in a single folder. Returns how many.
+    pub fn forget_kind_in_folder(&mut self, folder_id: i64, kind: &str) -> Result<usize, String> {
+        self.forget_kind_where(kind, Some(folder_id))
+    }
+
+    fn forget_kind_where(&mut self, kind: &str, folder_id: Option<i64>) -> Result<usize, String> {
         let files: Vec<(i64, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT folder_id, path FROM files WHERE kind = ?1")
-                .map_err(e)?;
-            let rows = stmt
-                .query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(e)?
-                .collect::<Result<_, _>>()
-                .map_err(e)?;
+            let mut stmt = match folder_id {
+                Some(_) => self
+                    .conn
+                    .prepare("SELECT folder_id, path FROM files WHERE kind = ?1 AND folder_id = ?2")
+                    .map_err(e)?,
+                None => self
+                    .conn
+                    .prepare("SELECT folder_id, path FROM files WHERE kind = ?1")
+                    .map_err(e)?,
+            };
+            let rows = match folder_id {
+                Some(id) => stmt
+                    .query_map(params![kind, id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(e)?
+                    .collect::<Result<_, _>>()
+                    .map_err(e)?,
+                None => stmt
+                    .query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(e)?
+                    .collect::<Result<_, _>>()
+                    .map_err(e)?,
+            };
             rows
         };
         for (folder_id, path) in &files {
@@ -698,6 +720,15 @@ mod tests {
         assert_eq!(store.file_paths(folder).unwrap(), vec!["/docs/typed.pdf".to_string()]);
         assert_eq!(store.chunk_count().unwrap(), 1);
         assert_eq!(store.forget_kind("image").unwrap(), 0);
+
+        let other = store.add_folder("/pics").unwrap();
+        store.replace_file(folder, "/docs/chart.png", &record, "image", &[ChunkInput { text: "kept elsewhere".into(), page: None }], &[vec![0.3, 0.4]]).unwrap();
+        store.replace_file(other, "/pics/chart.png", &record, "image", &[ChunkInput { text: "drop me".into(), page: None }], &[vec![0.5, 0.6]]).unwrap();
+        assert_eq!(store.forget_kind_in_folder(other, "image").unwrap(), 1);
+        let mut kept = store.file_paths(folder).unwrap();
+        kept.sort();
+        assert_eq!(kept, vec!["/docs/chart.png".to_string(), "/docs/typed.pdf".to_string()]);
+        assert!(store.file_paths(other).unwrap().is_empty());
 
         drop(store);
         let _ = std::fs::remove_file(&path);

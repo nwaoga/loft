@@ -376,8 +376,12 @@ impl Runtime {
         resolved: &Resolved,
     ) -> Result<u16, String> {
         self.stop(kind); // replace any existing server of this kind
-        let extra: &[&str] = if kind == ServerKind::Embed { &["--embeddings"] } else { &[] };
-        let server = self.start(model_path, model_id, ctx, resolved, extra)?;
+        let extra = match kind {
+            ServerKind::Embed => embed_args(effective_ctx(ctx, resolved), resolved.backend),
+            ServerKind::Chat => Vec::new(),
+        };
+        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let server = self.start(model_path, model_id, ctx, resolved, &extra)?;
         let port = server.port;
         match kind {
             ServerKind::Chat => self.chat = Some(server),
@@ -421,6 +425,28 @@ impl Runtime {
         // Room for a large picture (a few thousand image tokens) and the reply.
         self.start(model_path, model_id, 8192, &resolved, &["--mmproj", &mmproj])
     }
+}
+
+/// Most tokens the embedding server takes in one input. An embedding input
+/// has to fit in one physical batch, which llama-server keeps at 512 tokens
+/// unless told otherwise. A 1,600-byte chunk of English prose fits in that,
+/// but tables of figures, logs, source code and some other languages take
+/// 550 to 1,650 tokens. 2,048 holds any such chunk with its prefix and file
+/// name, is within every catalog model's context, and cost about 100 MiB
+/// more working memory with Nomic and EmbeddingGemma.
+const EMBED_MAX_TOKENS: u32 = 2048;
+
+/// The extra arguments for an embedding server with a context of `ctx`.
+/// OpenVINO keeps llama-server's own batch size: it is experimental, and
+/// the larger batch has not been tried on it. The indexer splits any chunk
+/// that does not fit.
+fn embed_args(ctx: u32, backend: Backend) -> Vec<String> {
+    let mut args = vec!["--embeddings".to_string()];
+    if backend != Backend::OpenVino {
+        let batch = ctx.min(EMBED_MAX_TOKENS).to_string();
+        args.extend(["--batch-size".to_string(), batch.clone(), "--ubatch-size".to_string(), batch]);
+    }
+    args
 }
 
 /// The context size a server is really started with: the model's, kept to
@@ -852,6 +878,16 @@ fn kill_with_parent(child: &Child) {
 mod tests {
     use super::*;
     use crate::inference::{resolve, verify, Target};
+
+    #[test]
+    fn the_embedding_batch_holds_a_dense_chunk() {
+        for backend in [Backend::Cpu, Backend::Vulkan, Backend::Cuda, Backend::Metal] {
+            assert_eq!(embed_args(8192, backend), ["--embeddings", "--batch-size", "2048", "--ubatch-size", "2048"]);
+        }
+        // Never larger than the context, and OpenVINO is left as it was.
+        assert_eq!(embed_args(1024, Backend::Cpu)[4], "1024");
+        assert_eq!(embed_args(2048, Backend::OpenVino), ["--embeddings"]);
+    }
 
     fn dirs_models() -> PathBuf {
         // Mirror the app's APPDATA/com.loft.desktop/models location on Windows.

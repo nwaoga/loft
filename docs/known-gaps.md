@@ -36,10 +36,16 @@ to check the rest on other hardware and operating systems.
   Nomic Embed Text, 0.20 for EmbeddingGemma, and 0.42 for BGE-M3, all measured on the sample
   folder. `select_context` keeps a hit when its score is greater than or equal to that floor.
   (With one floor for both, EmbeddingGemma found nothing: it scores a relevant excerpt
-  around 0.25 to 0.35. BGE-M3's unrelated hits sit around 0.24 to 0.41, so a floor of 0.42
-  keeps the answerable ones.) Other folders may sit differently from the sample one.
-  BGE-M3's floor came from the dense Hugging Face weights on `sample-docs`; a re-check through
-  the GGUF/`llama-server` path is still worth doing.
+  around 0.25 to 0.35.) Other folders may sit differently from the sample one.
+  BGE-M3's floor came from the dense Hugging Face weights on `sample-docs`. A re-check through
+  the GGUF/`llama-server` path kept 0.42: unrelated questions scored 0.24 to 0.44 (19 of 20
+  below the floor) and answerable ones 0.46 to 0.76. Short lookups of a name or code often
+  score lower and rely on keyword search. BGE-M3 was not run inside the app.
+- **Keyword search has been run with real models only on the sample folder.** In the app,
+  a question naming an account number that one file holds cited that file although its
+  similarity was below the floor, and off-topic questions were still declined. It has not
+  been measured on a real folder, and the one-time full-text build for an existing large
+  index has not been timed.
 - **macOS power detection via `pmset` has not been verified on this Windows review machine**,
   or on a real Retina Mac. Loft polls `pmset -g batt` every 30 seconds and treats an unread
   result as unknown, which it already treats as mains power.
@@ -51,13 +57,27 @@ to check the rest on other hardware and operating systems.
 - **Power changes were simulated.** Windows' power notification is registered and the
   switching logic is tested end to end with simulated readings, but the charger was not
   actually pulled, and no energy figure has been measured (that needs a run on battery).
-- **Indexing's recovery was tested with a stand-in, not a real crash.** A file is not stored
-  when the embedding model stops answering, files under a place that could not be scanned
-  are kept, and a folder whose run was cut short is queued again when the model is back.
-  The first two are unit-tested against a stand-in server and on the rule alone; nobody has
-  killed the real embedding server during a run, or unplugged a share. A folder on a drive
-  that is missing at launch is not picked up when the drive returns (only when the embedding
-  server next restarts, or on Rebuild).
+- **Indexing's recovery from a crash was tried by hand once; a lost share never was.** A
+  file is not stored when the embedding model stops answering, files under a place that
+  could not be scanned are kept, and a folder whose run was cut short is queued again when
+  the model is back. Killing the real embedding server twice during one long run (Windows,
+  Vulkan, 200 generated files) put the folder in error, kept the finished files, and
+  indexing carried on to the end once the server was back. That run used a one-off script:
+  the automated tests cover a stand-in server and which folder states are re-queued. Nobody
+  has unplugged a share during a scan (none could be disconnected safely when this was
+  tried), so keeping those files is tested on the rule alone. A folder on a drive
+  that is missing at launch is picked up when the path returns, unless that folder is stopped
+  or its index was deleted; that resume is unit-tested against a temporary folder, not by
+  unplugging a real drive.
+- **Dense text indexed before the larger embedding batch keeps its old vectors.** Tables of
+  figures, logs and code often took more than the 512 tokens the embedding server accepted,
+  so their vectors described only the start of each chunk, or the chunk was left out. The
+  limit is now 2,048 tokens, but files already indexed change only when they are edited or
+  the folder is rebuilt. The larger limit was tried with Nomic and EmbeddingGemma on Vulkan
+  and the CPU, not with BGE-M3, CUDA or Metal. OpenVINO keeps 512, and there long chunks are
+  split into smaller ones. Very dense text is slow to embed on the CPU, and Stop waits for
+  the request in progress. A question close to the 2,000-character limit that is nearly all
+  digits or symbols can still be too long to embed.
 - **Chat history has only been tested with dozens of conversations**, not thousands; search
   is a plain scan of titles and messages, with no full-text index.
 - **Per-model engine choices are not implemented**: the plugged-in and battery choices apply
@@ -73,7 +93,30 @@ to check the rest on other hardware and operating systems.
   computer-drawn sample scans, not on photographed or skewed pages. Opening a PDF at its page
   is built for the common Windows PDF apps but has not been clicked through by hand.
 - Answer and follow-up tuning was done on a four-file sample folder with Qwen 2.5 3B + Nomic
-  embeddings. Other chat models may rewrite follow-ups less reliably.
+  embeddings. A check on 29 December 2026 used a made-up folder of 80 text files (139 chunks)
+  and left the settings unchanged; a real user's folder has still not been measured.
+  - The right file was among the excerpts for all 34 answerable questions with both Nomic and
+    EmbeddingGemma. Keyword search supplied 2 of those with Nomic and 4 with EmbeddingGemma.
+    With Nomic, all 10 unrelated questions scored above the 0.45 floor (0.46 to 0.59), so the
+    chat model had to decline them. With EmbeddingGemma all 10 scored below 0.20.
+  - With Nomic, Qwen 2.5 3B answered 33 of 34 correctly and declined 20 of 20 unanswerable
+    questions, Llama 3.2 3B 34 and 20, and Gemma 3 4B 32 and 19. Gemma's two misses gave the
+    right fact followed by the "couldn't find" sentence, so they counted as declines.
+  - Of 22 follow-ups that depend on earlier turns, the rewrite named the subject 20 times
+    with Qwen, 21 with Llama and 18 with Gemma. All three left some follow-ups without a
+    pronoun ("When is the interim report due?") unexpanded. Of 6 questions that changed the
+    subject, Qwen and Llama each tied one to the old topic and Gemma none. When such a
+    question contains "there", "it" or "this" and is rightly left unchanged, Loft still
+    searches with the previous question added.
 - Twice, a single question has taken 13–19 s to start (once on the first answer after launch,
   once before the sources appeared) on the Vulkan build, and was fast when repeated. The cause
-  is not known.
+  of those two was not recorded. On 29 December 2026, on an RTX 5070 Ti Laptop GPU, the same
+  pattern appeared when the NVIDIA driver's shader cache was pointed at an empty folder
+  (`__GL_SHADER_DISK_CACHE_PATH`). Across 8 such starts the first answer took 7.5 to 10.5 s
+  with Qwen 2.5 3B, 9.3 s with Llama 3.2 3B and 15.6 to 30.2 s with Gemma 3 4B. When the first
+  question was a follow-up, 8.2 to 12.3 s passed before the sources appeared, because the
+  rewrite runs first. The engine log put the time in prompt evaluation, and the same question
+  or a later launch with that cache filled was fast again. Under normal conditions, 18 starts
+  and about 360 questions, including after up to 3 minutes idle and during indexing, never
+  took more than 3.6 s to start. Nothing has been changed for this, and it was not tried on
+  the RTX 4050 where Loft was developed.

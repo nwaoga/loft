@@ -5,6 +5,15 @@
   const invoke = window.__TAURI__.core.invoke;
   const log = (msg) => invoke("dev_log", { msg: String(msg) });
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const withTimeout = (promise, ms, what) => {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timed out waiting for " + what)), ms);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  };
   // This window is driven by a test. Say so on it: it sits where the user's
   // own Loft would be, and a question typed into it both gets a useless
   // answer (it only knows the sample folder) and stops the test's own.
@@ -112,8 +121,8 @@
     saved: () => JSON.parse(localStorage.getItem("loft.chatOptions") || "{}"),
   };
   // Chat history: the saved conversations, and the panel that lists them.
-  const chats = (query = null) => invoke("list_conversations", { query });
-  const saved = (id) => invoke("get_conversation", { id });
+  const chats = (query = null) => withTimeout(invoke("list_conversations", { query }), 15000, "the conversation list");
+  const saved = (id) => withTimeout(invoke("get_conversation", { id }), 15000, "a saved conversation");
   const convs = {
     open: async () => {
       if (!$(".history")) $(".bar-btn").click();
@@ -180,7 +189,7 @@
       btn.click();
       await sleep(80);
       const confirm = $(".confirm", sampleRow());
-      if (!confirm) return;
+      if (!confirm) throw new Error(`confirm missing after "${title}"`);
       const want = title.startsWith("Rebuild")
         ? "Rebuild"
         : title.startsWith("Delete")
@@ -188,10 +197,32 @@
           : title.startsWith("Remove")
             ? "Remove"
             : null;
-      if (!want) return;
+      if (!want) throw new Error(`no confirm action for "${title}"`);
       const go = $$("button", confirm).find((b) => text(b) === want);
       if (!go) throw new Error(`confirm "${want}" missing after "${title}"`);
       go.click();
+    };
+    const folderNamed = (name) => $$(".folder").find((f) => text($(".name", f)).startsWith(name));
+    const samplePath = () => $(".name", sampleRow()).title;
+    const trySampleButton = () => $$("button.add").find((b) => text(b) === "Try sample-docs");
+    const confirmOn = async (row, title, accept) => {
+      const btn = $(`button[title^="${title}"]`, row);
+      if (!btn) throw new Error(`no folder button titled "${title}"`);
+      btn.click();
+      await sleep(80);
+      const confirm = $(".confirm", row);
+      if (!confirm) throw new Error(`confirm missing after "${title}"`);
+      const label = text(confirm);
+      const want = title.startsWith("Rebuild")
+        ? "Rebuild"
+        : title.startsWith("Delete")
+          ? "Delete"
+          : "Remove";
+      const go = $$("button", confirm).find((b) => text(b) === (accept ? want : "Cancel"));
+      if (!go) throw new Error(`confirm "${accept ? want : "Cancel"}" missing after "${title}"`);
+      go.click();
+      await sleep(200);
+      return label;
     };
 
     // (A previous run may have left the sample folder un-indexed.)
@@ -592,6 +623,7 @@
     // It is saved, but as what it is: reopened later it still says "stopped".
     await sleep(300);
     const stoppedTitle = text($(".chat-title"));
+    await log(`4a checking the stopped answer | title: ${stoppedTitle}`);
     const stoppedView = await saved((await chats()).conversations[0].id);
     const stoppedMessage = stoppedView.messages[stoppedView.messages.length - 1];
     $(".new-chat").click();
@@ -634,14 +666,19 @@
     type("In the Harbour Cafe loyalty pilot, who owns what, and what happens on each date in the timeline?");
     await sleep(100);
     $(".send").click();
-    await sleep(40);
+    await waitFor(
+      () => (($(".turn.last .answer") && $(".turn.last .answer").textContent) || "").trim().length > 0,
+      120000,
+      "the first words of the answer",
+    );
     const lengths = [];
     for (const name of ["Folders", "Settings", "Folders"]) {
       if (name === "Settings") $('[aria-label="Settings"]').click();
       else tab(name);
       await sleep(120);
+      const answerLen = (($(".turn.last .answer") && $(".turn.last .answer").textContent) || "").trim().length;
       lengths.push(
-        `${name} ${text($(".turn.last .answer p:not(.waiting)")).length}${$(".send.stop") ? " running" : " done"}${$(".segmented .answering") ? " marked" : ""}`,
+        `${name} ${answerLen}${$(".send.stop") ? " running" : " done"}${$(".segmented .answering") ? " marked" : ""}`,
       );
       if (!!$(".send.stop") !== !!$(".segmented .answering")) {
         throw new Error(`the Ask tab's marker does not match the request (${lengths.join(", ")})`);
@@ -650,9 +687,9 @@
     await waitFor(() => !$(".send.stop"), 120000, "the answer to finish on another tab");
     await sleep(50);
     if ($(".segmented .answering")) throw new Error("the Ask tab is still marked after the answer finished");
-    const hiddenAnswer = $(".turn.last .answer p:not(.waiting)");
-    if (!hiddenAnswer || hiddenAnswer.textContent.trim().length < 40 || $(".turn.last .error")) {
-      throw new Error(`the answer did not survive switching tabs (${lengths.join(", ")})`);
+    const hiddenAnswer = (($(".turn.last .answer") && $(".turn.last .answer").textContent) || "").trim();
+    if (hiddenAnswer.length < 40 || $(".turn.last .error")) {
+      throw new Error(`the answer did not survive switching tabs (${lengths.join(", ")}): ${hiddenAnswer.slice(0, 120)}`);
     }
     tab("Ask");
     await sleep(300);
@@ -706,6 +743,74 @@
     await act("Rebuild");
     await waitFor(() => sampleStatus().includes("watching"), 120000, "re-indexing to finish");
     await log(`11 re-indexed | ${folderLine()}`);
+
+    // Folder confirmations: Cancel leaves the sample folder as it is.
+    tab("Folders");
+    await sleep(300);
+    const rebuildAsk = await confirmOn(sampleRow(), "Rebuild", false);
+    const deleteAsk = await confirmOn(sampleRow(), "Delete indexed data", false);
+    const removeAsk = await confirmOn(sampleRow(), "Remove folder", false);
+    if (!rebuildAsk.includes("Rebuild this folder's index from scratch?")) {
+      throw new Error(`rebuild confirmation text was "${rebuildAsk}"`);
+    }
+    if (!deleteAsk.includes("Delete indexed data?")) {
+      throw new Error(`delete confirmation text was "${deleteAsk}"`);
+    }
+    if (!removeAsk.includes("Remove this folder from Loft?")) {
+      throw new Error(`remove confirmation text was "${removeAsk}"`);
+    }
+    if (!sampleStatus().includes("watching")) {
+      throw new Error(`Cancel on a folder confirmation changed the sample folder: ${folderLine()}`);
+    }
+    if (trySampleButton()) throw new Error("Try sample-docs should stay hidden while sample-docs is already added");
+    await log(`11b folder confirmations cancelled | rebuild: "${rebuildAsk}" | delete: "${deleteAsk}" | remove: "${removeAsk}" | ${folderLine()}`);
+
+    // Stop indexing: Rebuild, stop the run, and leave it stopped until Rebuild.
+    await act("Rebuild");
+    // sample-docs can finish in well under a second, so poll faster than the
+    // usual 150 ms wait. The row still says "watching" until Rebuild starts.
+    let stopBtn = null;
+    let sawBusy = false;
+    const stopWait = Date.now();
+    while (Date.now() - stopWait < 15000) {
+      const status = sampleStatus();
+      if (/Indexing|Scanning|Waiting to index/.test(status)) sawBusy = true;
+      stopBtn = $('button[title="Stop indexing"]', sampleRow());
+      if (stopBtn) break;
+      if (sawBusy && status.includes("watching")) {
+        throw new Error(`Rebuild finished before Stop indexing could be clicked: ${folderLine()}`);
+      }
+      await sleep(20);
+    }
+    if (!stopBtn) throw new Error("timed out waiting for the Stop indexing button");
+    const statusBeforeStop = sampleStatus();
+    stopBtn.click();
+    await waitFor(() => sampleStatus() === "Indexing stopped", 20000, "Indexing stopped");
+    await sleep(2500);
+    if (sampleStatus() !== "Indexing stopped") {
+      throw new Error(`Stop did not stick: ${folderLine()}`);
+    }
+    await log(`11c stopped indexing | before Stop: ${statusBeforeStop} | ${folderLine()}`);
+    await act("Rebuild");
+    await waitFor(() => sampleStatus().includes("watching"), 120000, "rebuild after Stop to finish");
+    await log(`11d rebuilt after Stop | ${folderLine()}`);
+
+    // Library badge: copy one sample file through the same drop command the window uses.
+    const dropFile = `${samplePath().replace(/[\\/]$/, "")}${samplePath().includes("\\") ? "\\" : "/"}faq.txt`;
+    const dropped = await invoke("add_documents", { paths: [dropFile] });
+    // The badge is written as "Loft library" and shown in capitals.
+    await waitFor(
+      () => folderNamed("Library") && /loft library/i.test(text($(".badge", folderNamed("Library")))),
+      15000,
+      "the Loft library badge",
+    );
+    await waitFor(
+      () => /watching|Indexing|Waiting to index/.test(text($(".status", folderNamed("Library")))),
+      20000,
+      "the library folder to appear",
+    );
+    await log(`11e library drop | added: ${(dropped.added || []).join(", ") || "(none)"} | ${folderLine()} | badge: ${text($(".badge", folderNamed("Library")))}`);
+
     tab("Ask");
     await sleep(300);
     await convs.resume(titleA);
@@ -778,10 +883,10 @@
     }
     await log(`12L larger window | panel ${pw0}x${ph0} -> ${pw1}x${ph1} -> ${pw2}x${ph2} | window ${win0.join("x")} -> ${win1.join("x")} -> ${win2.join("x")}`);
 
-    // Esc leaves it for the main tab; the steps below go on in Settings.
+    // Esc leaves Usage for the tab that was open before it; the steps below go on in Settings.
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-    await waitFor(() => !$(".tab-content.shown .usage-view") && $(".tab-content.shown .ask, .tab-content.shown.fill"), 3000, "Esc to leave Usage");
-    $('[aria-label="Settings"]').click();
+    await waitFor(() => !$(".tab-content.shown .usage-view") && $(".tab-content.shown"), 3000, "Esc to leave Usage");
+    if (!$(".tab-content.shown .settings")) $('[aria-label="Settings"]').click();
     await waitFor(() => $(".tab-content.shown .settings"), 3000, "Settings to open again");
 
     // Themes: each one recolours the notch; the original is put back afterwards.
@@ -1071,8 +1176,35 @@
     await options.close();
     $('[aria-label="Settings"]').click();
     await waitFor(() => $(".tab-content.shown .settings .quit"), 3000, "Settings to reopen");
+    // Try sample-docs: remove the seeded folder, then add it back from Folders and Ask.
+    tab("Folders");
+    await sleep(300);
+    if (folderNamed("Library")) {
+      await confirmOn(folderNamed("Library"), "Remove folder", true);
+      await waitFor(() => !folderNamed("Library"), 10000, "the library folder to be removed");
+    }
+    await confirmOn(sampleRow(), "Remove folder", true);
+    await waitFor(() => !folderNamed(SAMPLE), 10000, "sample-docs to be removed");
+    await waitFor(() => trySampleButton(), 5000, "Try sample-docs on Folders");
+    tab("Ask");
+    await sleep(300);
+    const askHint = text($(".hint-card"));
+    const askTry = $$(".hint-card button").find((b) => text(b) === "Try sample-docs");
+    if (!askTry) throw new Error(`Ask did not offer Try sample-docs with no folders: "${askHint}"`);
+    tab("Folders");
+    await sleep(300);
+    trySampleButton().click();
+    await waitFor(() => folderNamed(SAMPLE), 10000, "sample-docs to be added from Try sample-docs");
+    await waitFor(() => sampleStatus().includes("watching") || sampleStatus().includes("Indexing") || sampleStatus() === "Waiting to index…", 20000, "sample-docs to start after Try sample-docs");
+    await log(`17a Try sample-docs | Ask hint: "${askHint}" | ${folderLine()}`);
+    await waitFor(() => sampleStatus().includes("watching"), 120000, "sample-docs to finish after Try sample-docs");
+    if (trySampleButton()) throw new Error("Try sample-docs stayed visible after sample-docs was added");
+    await log(`17b sample-docs ready after Try sample-docs | ${folderLine()}`);
+
     await log("17 DONE - clicking Quit");
     await sleep(300);
+    if (!$(".tab-content.shown .settings")) $('[aria-label="Settings"]').click();
+    await waitFor(() => $(".tab-content.shown .settings .quit"), 3000, "the Quit button");
     $(".settings .quit").click();
   } catch (e) {
     await log("FAILED: " + (e && e.message ? e.message : e));

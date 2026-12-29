@@ -78,7 +78,7 @@ Smaller changes that came out of testing, worth knowing about:
   branch `indexing-reliability`:
   - When the embedding model stops answering, the file being indexed is not stored. Before,
     it was stored with whichever chunks had succeeded and then skipped as unchanged for
-    good. Only text the server *refuses* is still shortened or left out (`embed.rs`
+    good. Only text the server *refuses* is still split, shortened or left out (`embed.rs`
     `EmbedError`, `indexer.rs` `embed_or_stop`).
   - A directory or file the scan cannot read no longer counts as deleted: what was indexed
     from it is kept, and the folder says "Part of this folder could not be opened…"
@@ -94,15 +94,52 @@ Smaller changes that came out of testing, worth knowing about:
 
   **Verified** on Windows 11: `cargo test --lib`, 101 passed. The first three are tested
   against a stand-in embedding server that dies mid-file, answers with garbage, or refuses
-  chunks (`indexer::tests`). **Not verified:** the app was not run. The restart-then-resume
-  sequence has no test beyond which folder states are re-queued: worth killing the
-  embedding `llama-server` during a long index run and watching the folder go to an error
-  and then index again by itself. A real scan error (unplugging a share during a run) has
-  not been produced either; the rule is tested on its own. Whether dense text exceeds the
-  embedding server's 512-token batch is still an open question (index a dense CSV and look
-  for "input is too large" in the engine log).
-- Added 24 December 2026, branch `keyword-search-markdown-setup`: three features, none of
-  them run in the app with a model yet.
+  chunks (`indexer::tests`).
+
+  **Verified** on 29 December 2026 on Windows 11 (Vulkan, Nomic, a throwaway profile), in a
+  debug build driven by a one-off script that is not in the repository. While 200 generated
+  text files (4,185 chunks) were being indexed, `dev_kill_engine` killed the embedding
+  `llama-server`. About five seconds later the folder went to `error` with "The embedding
+  model stopped responding.", keeping the 82 files already finished. The supervisor was
+  already restarting the server, and about a second after the error appeared indexing carried
+  on by itself from the file that was cut short. A second kill, with the restart held back
+  by `dev_fail_target`, left that message showing in the Folders tab and the 127 finished
+  files in place. After Retry, indexing resumed within two seconds and ended with all 200
+  files, and a question about the last file cited it. The chat server was not disturbed.
+  The restart-then-resume sequence still has no automated test beyond which folder states
+  are re-queued. **Not verified:** a real scan error (unplugging a share during a run). No
+  removable drive was attached, and the only network shares were personal ones in use, so
+  that check was not run; the rule is tested on its own.
+- Added 29 December 2026: **dense text fits the embedding server's batch.** llama-server
+  keeps an embedding input to one physical batch of 512 tokens by default. A 1,600-byte
+  chunk of English prose is well under that, but generated CSV, log, JSON and source-code
+  chunks took about 750 to 1,600 tokens with Nomic and EmbeddingGemma (and Chinese and
+  Russian about 550 to 720 with Nomic). The engine log said "input (N tokens) is too large
+  to process". Such chunks had their vector made from the first 600 bytes only. For the
+  densest, such as a CSV of figures with EmbeddingGemma, even 600 bytes was refused, which
+  dropped the chunk.
+  - The embedding server now starts with `--batch-size 2048 --ubatch-size 2048`
+    (`runtime.rs` `embed_args`), or the context size if that is smaller. This cost about 60
+    to 105 MiB more compute memory. Prose was embedded no slower, and its vectors were
+    unchanged (cosine similarity 0.9995 or higher). OpenVINO keeps the default.
+  - A chunk the server still refuses is halved until its pieces fit, and each piece is
+    stored with its own vector (`indexer.rs` `embed_in_pieces`). If a piece under 300 bytes
+    is refused too, the old rule applies: the first 600 bytes, or the chunk is left out.
+
+  **Verified** on Windows 11: `cargo test --lib`, 119 passed, including a stand-in server
+  with a length limit (`a_chunk_too_long_for_the_batch_is_split`). The ignored test
+  `indexer::tests::dense_text_is_embedded_whole` passed with Nomic and EmbeddingGemma: no
+  refusals in the log, and with the default 512-token batch the same CSV was split and kept.
+  `indexer::tests::end_to_end` passed. In a debug build with EmbeddingGemma, 15 generated
+  files (CSV, log, JSON, code, hashes, other scripts) were indexed as 422 chunks of up to
+  1,613 tokens with no errors in the engine log. The larger batch was also tried directly
+  on Intel graphics and on the CPU. **Not verified:** BGE-M3, CUDA, Metal and OpenVINO. On
+  the CPU here, four of the densest chunks took 3 to 6 seconds, so a request of 16 such
+  chunks is slow and Stop waits for it. Files indexed before this change keep their old
+  vectors until they change or the folder is rebuilt.
+- Added 24 December 2026, branch `keyword-search-markdown-setup`: three features. Keyword
+  search has since been run in the app with real models on `sample-docs` (below); the other
+  two have not been run in the app with a model yet.
   - **Keyword search.** An FTS5 index (`fts_chunks`) over chunk text sits beside the vectors,
     kept in step by triggers; an index from an older build is taken in when the database is
     first opened (no re-indexing). Next to the 6 nearest chunks, up to 3 chunks holding one
@@ -111,13 +148,21 @@ Smaller changes that came out of testing, worth knowing about:
     files: `src-tauri/src/store.rs` (`keyword_search`), `src-tauri/src/rag.rs`
     (`keyword_terms`, `with_keyword_hits`). Tests: `store::tests::keyword_search_*`,
     `store::tests::an_index_from_before_keyword_search_is_taken_in`, `rag::tests::keyword_*`.
-    **Not verified:** any real folder. Worth checking: a question naming an order number,
-    code or surname that only one file holds now cites that file; an off-topic question is
-    still declined at once (one that shares a rare word with a file now goes to the chat
-    model, which should decline); a keyword source can show a low percentage beside the
-    usual ones; opening an existing large index for the first time does not stall at launch
-    (the one-time full-text build has not been timed). The 1-in-100 rule and the 3-hit limit
-    are first guesses.
+    **Verified** on 29 December 2026 on Windows 11 (Vulkan, `sample-docs`, a throwaway
+    profile), in a debug build driven by a one-off script, with Qwen 2.5 3B and Nomic:
+    "What is HC-20418?" (an account number only `delivery-note.png` holds) scored below the
+    0.45 floor, yet was answered and cited that file at 37%. "Tell me about HC-20418" showed
+    the same 37% source beside a 47% one found by meaning. "Who is Tomasz?" cited
+    `project-plan.md` at 42%. Three off-topic questions were declined with no sources: one
+    at once, without the model; the other two, including one sharing the rare name
+    "Marguerite", by the model. A one-off test of `rag::answer` on the same folder, with
+    Nomic and Qwen, Nomic and Gemma 3 4B, and BGE-M3 and Qwen, cited the right file for all
+    20 code, number and name questions (among them the surname "Marsh") and declined all 15
+    questions the files do not answer, including off-topic ones that only a keyword hit sent
+    to the model. Neither the script nor that test is in the repository. **Not verified:**
+    any real folder; whether opening an existing large index for the first time stalls at
+    launch (the one-time full-text build has not been timed). The 1-in-100 rule and the
+    3-hit limit are first guesses.
   - **Markdown answers, Copy and Retry.** Answers are rendered by `src/lib/markdown.ts`
     (no dependency; everything the model wrote is escaped before a tag is added; links are
     text with the address as a tooltip, not clickable). Copy copies the answer's Markdown.
@@ -236,7 +281,19 @@ the chat model was asked. Each embedding model now has its own floor in `catalog
 (`minScore`: 0.45 for Nomic, 0.20 for EmbeddingGemma). On the first machine `scripts\win-smoke.bat`
 then reached `[dev] 17 DONE` with Qwen 2.5 3B and EmbeddingGemma, and again with Qwen and
 Nomic. **Still to check:** the Llama 3.2 / EmbeddingGemma pair itself on this machine (the
-re-test used Qwen as the chat model). BGE-M3's floor is 0.42 from a dense-weight measurement on `sample-docs`; a GGUF/`llama-server` re-check is still worth doing.
+re-test used Qwen as the chat model).
+
+BGE-M3's floor of 0.42 came from a dense-weight measurement on `sample-docs`. It was
+re-checked on 29 December 2026 on this machine through the real path (the catalog's
+`bge-m3-FP16.gguf`, checksum verified, on `llama-server` with Vulkan, indexed by Loft into a
+throwaway database) and left at 0.42. Best match per question: 0.25 to 0.41 for the 6
+unrelated questions of `rag::tests::end_to_end` and 0.46 to 0.76 for 13 answerable ones from
+it. With more questions added, 0.24 to 0.44 for 20 unrelated (19 below the floor) and 0.46
+to 0.76 for 23 answerable. The excerpt holding the answer can score lower than the best
+match (0.43 for "Who owns the supplier contract?"), so a higher floor would drop it. Short
+lookups of a name or code often score 0.20 to 0.40 and are found by keyword search. With
+Qwen 2.5 3B, the answerable questions tried were answered and the unrelated ones declined.
+BGE-M3 was not run inside the app or on another folder.
 
 ### GitHub-hosted macOS 15, Apple Silicon — 14 November 2026
 

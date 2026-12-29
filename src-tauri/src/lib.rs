@@ -1955,6 +1955,8 @@ pub fn run() {
 
             // File-watcher events -> debounced index requests.
             jobs::spawn_debouncer(app.handle().clone(), watch_rx);
+            // A drive that was missing at launch is picked up when it returns.
+            jobs::spawn_missing_folder_watch(app.handle().clone());
 
             // Auto-start servers for any already-installed selected models.
             // (When the embedding server comes up, folders are brought up to date.)

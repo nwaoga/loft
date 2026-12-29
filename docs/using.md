@@ -19,7 +19,8 @@ Ctrl/Cmd+Shift+Space summons the notch.
 
 On a folder, **Rebuild**, **Delete indexed data**, and **Remove** ask for confirmation.
 **Stop indexing** ends a run that is in progress or still waiting. The folder then shows
-**Indexing stopped** and stays that way until you rebuild it.
+**Indexing stopped** and stays that way until you rebuild it. Dropping files still copies
+them into a stopped library; they are indexed when you rebuild.
 
 Settings also holds:
 

@@ -155,19 +155,34 @@ fn picture_describer(app: &AppHandle) -> Option<crate::vision::Describer> {
 
 /// Read every indexed picture again: called when picture descriptions are
 /// turned on, off, or switched to another model. Returns how many pictures.
+/// Stopped and idle folders keep their existing picture records.
 pub fn reread_pictures(app: &AppHandle) -> Result<usize, String> {
     let (forgotten, folders) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
-        (store.forget_kind("image")?, store.list_folders()?)
+        pictures_to_reread(&mut store)?
     };
     for folder in folders {
-        if should_reindex_after_picture_change(&folder.status) {
-            request_index(app, folder.id, false);
-        }
+        request_index(app, folder.id, false);
     }
     emit_changed(app);
     Ok(forgotten)
+}
+
+/// Forget pictures only in folders that will actually be reindexed.
+fn pictures_to_reread(
+    store: &mut crate::store::Store,
+) -> Result<(usize, Vec<crate::store::FolderRow>), String> {
+    let folders = store.list_folders()?;
+    let mut forgotten = 0;
+    let mut reindex = Vec::new();
+    for folder in folders {
+        if should_reindex_after_picture_change(&folder.status) {
+            forgotten += store.forget_kind_in_folder(folder.id, "image")?;
+            reindex.push(folder);
+        }
+    }
+    Ok((forgotten, reindex))
 }
 
 // ------------------------------- jobs ------------------------------------
@@ -391,8 +406,9 @@ fn run_note(failed: u32, partial: u32, unscanned: u32) -> Option<String> {
 #[cfg(test)]
 mod note_tests {
     use super::{
-        auto_index_on_embed_ready, left_alone_until_rebuild, needs_resuming, run_note,
-        should_reindex_after_picture_change, status_after_user_cancel,
+        auto_index_on_embed_ready, folders_returned_from_missing, left_alone_until_rebuild,
+        missing_folder_ids, needs_resuming, pictures_to_reread, process_drop, run_note,
+        should_index_library_after_drop, should_reindex_after_picture_change, status_after_user_cancel,
     };
 
     #[test]
@@ -475,6 +491,171 @@ mod note_tests {
 
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_drop_does_not_reindex_a_stopped_library() {
+        assert!(!should_index_library_after_drop("stopped"));
+        assert!(should_index_library_after_drop("idle"));
+        assert!(should_index_library_after_drop("ready"));
+        assert!(should_index_library_after_drop("pending"));
+
+        let db = std::env::temp_dir().join(format!(
+            "loft-drop-stop-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&db);
+        let store = crate::store::Store::open(&db).unwrap();
+        let library_id = store.add_folder("/library").unwrap();
+        store.set_folder_status(library_id, "stopped").unwrap();
+
+        let root = std::env::temp_dir().join(format!(
+            "loft-drop-stop-files-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let library = root.join("Library");
+        std::fs::create_dir(&library).unwrap();
+        let note = root.join("note.txt");
+        std::fs::write(&note, "dropped while stopped").unwrap();
+        let (result, job) = process_drop(
+            vec![note.to_string_lossy().into_owned()],
+            &library,
+            || Ok(library_id),
+            |_| panic!("unexpected folder"),
+        );
+        assert_eq!(result.added, ["note.txt"]);
+        assert_eq!(job, Some(library_id));
+        assert!(library.join("note.txt").is_file());
+
+        let row = store.folder(library_id).unwrap().unwrap();
+        assert_eq!(row.status, "stopped");
+        assert!(!should_index_library_after_drop(&row.status));
+
+        // Delete Index leaves the library idle; a later duplicate drop still
+        // asks for indexing so the missing records can be recovered.
+        store.set_folder_status(library_id, "idle").unwrap();
+        let idle = store.folder(library_id).unwrap().unwrap();
+        assert_eq!(idle.status, "idle");
+        assert!(should_index_library_after_drop(&idle.status));
+
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_picture_change_keeps_pictures_in_a_stopped_folder() {
+        let path = std::env::temp_dir().join(format!(
+            "loft-stopped-pictures-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut store = crate::store::Store::open(&path).unwrap();
+        store.ensure_embedding_space("model-a", 2).unwrap();
+        let stopped = store.add_folder("/stopped").unwrap();
+        let idle = store.add_folder("/idle").unwrap();
+        let ready = store.add_folder("/ready").unwrap();
+        store.set_folder_status(stopped, "stopped").unwrap();
+        store.set_folder_status(idle, "idle").unwrap();
+        store.set_folder_status(ready, "ready").unwrap();
+
+        let record = crate::store::FileRecord {
+            hash: "h".into(),
+            mtime: 1,
+            size: 1,
+        };
+        let picture = crate::store::ChunkInput {
+            text: "a chart".into(),
+            page: None,
+        };
+        store
+            .replace_file(stopped, "/stopped/chart.png", &record, "image", &[picture.clone()], &[vec![0.1, 0.2]])
+            .unwrap();
+        store
+            .replace_file(idle, "/idle/chart.png", &record, "image", &[picture.clone()], &[vec![0.3, 0.4]])
+            .unwrap();
+        store
+            .replace_file(ready, "/ready/chart.png", &record, "image", &[picture], &[vec![0.5, 0.6]])
+            .unwrap();
+
+        let (forgotten, reindex) = pictures_to_reread(&mut store).unwrap();
+        assert_eq!(forgotten, 1);
+        assert_eq!(reindex.iter().map(|folder| folder.id).collect::<Vec<_>>(), vec![ready]);
+        assert_eq!(store.file_paths(stopped).unwrap(), vec!["/stopped/chart.png".to_string()]);
+        assert_eq!(store.file_paths(idle).unwrap(), vec!["/idle/chart.png".to_string()]);
+        assert!(store.file_paths(ready).unwrap().is_empty());
+        assert_eq!(store.folder(stopped).unwrap().unwrap().status, "stopped");
+        assert_eq!(store.folder(idle).unwrap().unwrap().status, "idle");
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_missing_folder_is_resumed_when_its_path_returns() {
+        let root = std::env::temp_dir().join(format!(
+            "loft-missing-drive-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let gone = root.join("gone");
+        let stopped_path = root.join("stopped");
+        let idle_path = root.join("idle");
+        std::fs::create_dir_all(&stopped_path).unwrap();
+        std::fs::create_dir_all(&idle_path).unwrap();
+
+        let db = root.join("index.db");
+        let store = crate::store::Store::open(&db).unwrap();
+        let missing = store.add_folder(&gone.to_string_lossy()).unwrap();
+        let stopped = store.add_folder(&stopped_path.to_string_lossy()).unwrap();
+        let idle = store.add_folder(&idle_path.to_string_lossy()).unwrap();
+        store.set_folder_status(missing, "error").unwrap();
+        store.set_folder_status(stopped, "stopped").unwrap();
+        store.set_folder_status(idle, "idle").unwrap();
+
+        let folders = store.list_folders().unwrap();
+        let missing_ids = missing_folder_ids(&folders);
+        assert!(missing_ids.contains(&missing));
+        assert!(!missing_ids.contains(&stopped));
+        assert!(folders_returned_from_missing(&folders, &missing_ids).is_empty());
+
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::remove_dir_all(&stopped_path).unwrap();
+        std::fs::remove_dir_all(&idle_path).unwrap();
+        let gone_again = missing_folder_ids(&store.list_folders().unwrap());
+        assert!(gone_again.contains(&stopped));
+        assert!(gone_again.contains(&idle));
+
+        std::fs::create_dir_all(&stopped_path).unwrap();
+        std::fs::create_dir_all(&idle_path).unwrap();
+        let returned = store.list_folders().unwrap();
+        let resumed = folders_returned_from_missing(&returned, &missing_ids);
+        assert_eq!(resumed.iter().map(|folder| folder.id).collect::<Vec<_>>(), vec![missing]);
+        assert_eq!(store.folder(missing).unwrap().unwrap().status, "error");
+        assert_eq!(store.folder(stopped).unwrap().unwrap().status, "stopped");
+        assert_eq!(store.folder(idle).unwrap().unwrap().status, "idle");
+
+        let stopped_and_idle_returned = folders_returned_from_missing(&returned, &gone_again);
+        assert!(stopped_and_idle_returned.is_empty());
+
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -662,6 +843,69 @@ pub fn resume_interrupted(app: &AppHandle) {
     }
 }
 
+/// How often to look for a drive or folder path that was missing and is back.
+const MISSING_FOLDER_POLL: Duration = Duration::from_secs(5);
+
+fn folder_path_available(path: &str) -> bool {
+    Path::new(path).is_dir()
+}
+
+fn missing_folder_ids(folders: &[crate::store::FolderRow]) -> HashSet<i64> {
+    folders
+        .iter()
+        .filter(|folder| !folder_path_available(&folder.path))
+        .map(|folder| folder.id)
+        .collect()
+}
+
+/// Folders whose path was missing and is a directory again. Idle and stopped
+/// folders stay put until Rebuild.
+fn folders_returned_from_missing(
+    folders: &[crate::store::FolderRow],
+    previously_missing: &HashSet<i64>,
+) -> Vec<crate::store::FolderRow> {
+    folders
+        .iter()
+        .filter(|folder| {
+            previously_missing.contains(&folder.id)
+                && folder_path_available(&folder.path)
+                && !left_alone_until_rebuild(&folder.status)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Watch for a drive or folder that was missing at launch, or disappeared
+/// later, and pick it up when the path is available again.
+pub fn spawn_missing_folder_watch(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut missing = {
+            let state = app.state::<AppState>();
+            let folders = state.store.lock().unwrap().list_folders().unwrap_or_default();
+            missing_folder_ids(&folders)
+        };
+        loop {
+            tokio::time::sleep(MISSING_FOLDER_POLL).await;
+            let folders = {
+                let state = app.state::<AppState>();
+                let rows = state.store.lock().unwrap().list_folders().unwrap_or_default();
+                rows
+            };
+            let returned = folders_returned_from_missing(&folders, &missing);
+            missing = missing_folder_ids(&folders);
+            if returned.is_empty() {
+                continue;
+            }
+            for folder in returned {
+                stop_watcher(&app, folder.id);
+                start_watcher(&app, folder.id, &folder.path);
+                request_index(&app, folder.id, false);
+            }
+            emit_changed(&app);
+        }
+    });
+}
+
 /// True for a folder whose last run did not finish.
 fn needs_resuming(status: &str) -> bool {
     matches!(status, "error" | "pending" | "indexing")
@@ -687,6 +931,12 @@ fn auto_index_on_embed_ready(status: &str) -> bool {
 /// the user deleted the index of or stopped.
 fn should_reindex_after_picture_change(status: &str) -> bool {
     !left_alone_until_rebuild(status)
+}
+
+/// A drop may copy files into the library, but a stopped library stays
+/// stopped until Rebuild. Idle libraries still recover after Delete Index.
+fn should_index_library_after_drop(status: &str) -> bool {
+    status != "stopped"
 }
 
 // ------------------------------ commands ---------------------------------
@@ -896,8 +1146,16 @@ pub async fn add_documents(app: AppHandle, paths: Vec<String>) -> Result<AddDocu
     .map_err(|e| format!("drop processing failed: {e}"))?;
     // A duplicate may have lost its index after Delete Index or Remove Folder.
     // An incremental scan skips files that are already up to date.
+    // A stopped library stays stopped until Rebuild; copying the drop is enough.
     if let Some(id) = library_id {
-        request_index(&app, id, false);
+        let status = {
+            let state = app.state::<AppState>();
+            let row = state.store.lock().unwrap().folder(id).ok().flatten();
+            row.map(|folder| folder.status)
+        };
+        if status.as_deref().is_some_and(should_index_library_after_drop) {
+            request_index(&app, id, false);
+        }
     }
     emit_changed(&app);
     Ok(result)

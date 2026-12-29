@@ -16,9 +16,11 @@ not be added.
 **Rebuild**, **Delete indexed data**, and **Remove** ask for confirmation first. **Stop
 indexing** ends the current run, or a folder still waiting to start. The folder then shows
 **Indexing stopped** and is left alone until you rebuild: launch, a returning embedding
-model, an embedding-model change, a picture-description change, and `resume_interrupted`
-do not start it again. A model change still clears the old vectors, so a stopped folder
-stays stopped with an empty index until Rebuild.
+model, an embedding-model change, a picture-description change, a library drop, and
+`resume_interrupted` do not start it again. Dropped files are still copied into a stopped
+library; they are indexed when you rebuild. A picture-description change leaves pictures
+in a stopped folder as they are. A model change still clears the old vectors, so a stopped
+folder stays stopped with an empty index until Rebuild.
 
 Very large files are indexed **in part**: at most 2,000 chunks (about 3 MB of text) per file.
 Data exports such as spreadsheets of orders can hold tens of thousands of rows, which took a
@@ -30,11 +32,18 @@ What happens when something goes wrong part-way:
 
 - **The embedding model stops answering.** The file being indexed is not stored at all, so it
   cannot be left half-indexed and then skipped as unchanged. The run ends with an error, and
-  when the model is running again the folder is indexed again on its own. Only text the model
-  *refuses* (too long for it) is shortened or left out.
+  when the model is running again the folder is indexed again on its own.
+- **A chunk is too long for the embedding model.** The model takes up to 2,048 tokens at a
+  time, enough for a full chunk of even the densest tables and code. If it still refuses a
+  chunk, the chunk is split into smaller ones. Text it refuses for another reason is
+  shortened or left out.
 - **Part of the folder cannot be opened** (a network share that dropped, a cloud folder that
   is offline, a permission error). Files that were indexed from there are kept, not treated
   as deleted, and the folder says so.
+- **The folder or its drive is missing** (an unplugged disk, a path that is not there at
+  launch). The folder shows **Folder not found.** When the path is available again, Loft
+  starts watching and indexing it on its own. A folder you stopped, or whose index you
+  deleted, stays that way until you rebuild.
 - **A file cannot be read as its type** (a damaged or password-protected document). Loft
   remembers that against the file's contents and does not try again until the file changes.
   The folder goes on saying how many files could not be read.
