@@ -2,13 +2,14 @@
 // `[data-theme="<id>"]` in app.css; choosing one sets that attribute on <html>.
 // The choice is remembered in the webview's local storage.
 
-export type ThemeId = "midnight" | "graphite" | "ember" | "light";
+export type ThemeId = "midnight" | "graphite" | "ember" | "light" | "pulse";
 
 export const THEMES: { id: ThemeId; name: string }[] = [
   { id: "midnight", name: "Midnight" },
   { id: "graphite", name: "Graphite" },
   { id: "ember", name: "Ember" },
   { id: "light", name: "Light" },
+  { id: "pulse", name: "Pulse" },
 ];
 
 const KEY = "loft.theme";

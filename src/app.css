@@ -106,6 +106,31 @@
   --tone-grey: rgba(0, 0, 0, 0.6);
 }
 
+/* Pulse: ink #08111C, panel #101E2C, cyan #65DAF5, pale text #E7F4FA, amber #FFBD66. */
+[data-theme="pulse"] {
+  --notch: #101e2c;
+  --notch-border: rgba(101, 218, 245, 0.16);
+  --border-strong: rgba(101, 218, 245, 0.28);
+  --field-bg: #08111c;
+  --field-bg-focus: #08111c;
+  --field-bg-hover: rgba(101, 218, 245, 0.12);
+  --raised: rgba(101, 218, 245, 0.18);
+  --raised-hover: rgba(101, 218, 245, 0.24);
+  --scroll-thumb: rgba(101, 218, 245, 0.24);
+  --text: #e7f4fa;
+  --text-dim: rgba(231, 244, 250, 0.72);
+  --text-faint: rgba(231, 244, 250, 0.55);
+  --accent: #65daf5;
+  --accent-2: #65daf5;
+  --warn: #ffbd66;
+  --stop-bg: #e7f4fa;
+  --stop-fg: #08111c;
+}
+/* White does not read on cyan: the filled accent buttons take ink instead. */
+html[data-theme="pulse"] :is(.send:not(.stop), .dl.go, .dl:hover, .use:hover, .small-btn.primary) {
+  color: #08111c;
+}
+
 /* Midnight on a Mac is a step off pure black, closer to a native dark window,
    so the notch reads against the menu bar. The shared midnight values above
    are what Windows and Linux keep. The swatch in Settings follows along. */
