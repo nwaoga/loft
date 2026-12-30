@@ -47,6 +47,7 @@ export function createNativeAdapter(enabled: () => boolean): NativeAdapter {
   };
 }
 
+export const onSpeechSuspend = (listener: () => void) => subscribe<null>("voice:suspended", listener);
 export const speechAssets = () => invoke<SpeechAssets>("voice_assets");
 export const installSpeechAssets = () => invoke<void>("voice_install");
 export const cancelSpeechInstall = () => invoke<void>("voice_cancel_install");

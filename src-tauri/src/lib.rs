@@ -1910,6 +1910,8 @@ pub fn run() {
             #[cfg(debug_assertions)]
             let voice_dir = std::env::var_os("LOFT_VOICE_DIR").map(PathBuf::from).unwrap_or(voice_dir);
             app.manage(voice::Voice::new(voice_dir));
+            #[cfg(windows)]
+            voice::watch_suspend(app.handle().clone());
 
             // Tray icon (the menu bar on macOS, the notification area on
             // Windows, an app indicator on Linux): Loft has no title bar, so

@@ -254,6 +254,44 @@ pub async fn voice_speak(voice: State<'_, Voice>, turn_id: String, text: String)
     result
 }
 
+/// Let go of the microphone and speaker when the computer goes to sleep.
+#[cfg(windows)]
+pub fn watch_suspend(app: AppHandle) {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Power::{PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS};
+    use windows::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMSUSPEND};
+
+    static APP: OnceLock<AppHandle> = OnceLock::new();
+
+    unsafe extern "system" fn notified(_context: *const c_void, kind: u32, _setting: *const c_void) -> u32 {
+        if let (PBT_APMSUSPEND, Some(app)) = (kind, APP.get()) {
+            app.state::<Voice>().cancel_all();
+            let _ = app.emit("voice:suspended", ());
+        }
+        0
+    }
+
+    if APP.set(app).is_err() {
+        return;
+    }
+    let parameters = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(notified), Context: std::ptr::null_mut() };
+    let mut registration: *mut c_void = std::ptr::null_mut();
+    // SAFETY: with DEVICE_NOTIFY_CALLBACK the "recipient" is a pointer to the
+    // parameters, which the call copies; `notified` lives for ever.
+    let result = unsafe {
+        PowerRegisterSuspendResumeNotification(
+            DEVICE_NOTIFY_CALLBACK,
+            HANDLE(&parameters as *const _ as *mut c_void),
+            &mut registration,
+        )
+    };
+    if result.is_err() {
+        eprintln!("Loft: suspend notifications are unavailable ({result:?})");
+    }
+}
+
 /// Release whatever the turn holds. Safe to call twice, or for an old turn.
 #[tauri::command]
 pub fn voice_cancel(voice: State<Voice>, turn_id: String) {
