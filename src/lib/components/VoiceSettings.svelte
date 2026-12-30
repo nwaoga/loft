@@ -1,5 +1,7 @@
 <!-- The Voice section of Settings. Mounted by Settings.svelte. -->
 <script lang="ts">
+  import { cancelSpeechInstall, installSpeechAssets, onSpeechInstall, speechAssets } from "../voice/native";
+  import { onDestroy } from "svelte";
   import { setVoicePrefs, voicePrefs, type ResponseStyle } from "../voice/prefs.svelte";
   import type { Readiness } from "../voice/types";
 
@@ -27,6 +29,37 @@
     { id: "standard", name: "Standard", hint: "Reads the answer's prose" },
     { id: "brief", name: "Brief", hint: "Reads the first useful sentence" },
   ];
+
+  // The speech files are only ever downloaded from this button.
+  let downloadBytes = $state(0);
+  let installing = $state(false);
+  let percent = $state(0);
+  let installError = $state("");
+  const megabytes = $derived(downloadBytes ? ` (${Math.round(downloadBytes / 1e6)} MB download)` : "");
+
+  onDestroy(onSpeechInstall((received, total) => (percent = Math.round((received / Math.max(total, 1)) * 100))));
+  $effect(() => {
+    if (readiness !== "missing-assets") return;
+    speechAssets()
+      .then((a) => {
+        downloadBytes = a.downloadBytes;
+        installing ||= a.installing;
+      })
+      .catch(() => {});
+  });
+
+  async function install() {
+    installing = true;
+    percent = 0;
+    installError = "";
+    try {
+      await installSpeechAssets();
+    } catch (e) {
+      installError = String(e);
+    }
+    installing = false;
+    onchange?.();
+  }
 
   function change(patch: Parameters<typeof setVoicePrefs>[0]) {
     setVoicePrefs(patch);
@@ -56,6 +89,24 @@
 
   {#if voicePrefs.enabled}
     <p class="status" role="status">{reason || STATUS[readiness]}</p>
+
+    {#if readiness === "missing-assets"}
+      <div class="row card">
+        <div class="row-text">
+          <div class="row-title">Speech files</div>
+          <div class="row-sub">
+            {installing ? `Downloading… ${percent}%` : `Recognition on this computer${megabytes}.`}
+          </div>
+          {#if installing}<progress max="100" value={percent} aria-label="Download progress"></progress>{/if}
+          {#if installError}<div class="row-sub" role="alert">{installError}</div>{/if}
+        </div>
+        {#if installing}
+          <button onclick={() => cancelSpeechInstall()}>Cancel</button>
+        {:else}
+          <button onclick={install}>{installError ? "Retry" : "Install"}</button>
+        {/if}
+      </div>
+    {/if}
 
     <div class="row card">
       <div class="row-text">

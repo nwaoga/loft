@@ -110,7 +110,7 @@
 
   <div class="panel">
     <VoiceIndicator state={shown} level={voice.level} starting={voice.starting} error={voice.error} {visible} onstop={controller.stop} />
-    <div class="ask-area"><Ask ready /></div>
+    <div class="ask-area"><Ask ready voiceUi={false} /></div>
     <VoiceControls {voice} asking={ui.asking} onpress={controller.press} onrelease={controller.release} onstop={controller.stop} />
     {#if question}<p class="heard">Simulated transcript: {question}</p>{/if}
   </div>

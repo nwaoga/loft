@@ -8,6 +8,8 @@
   import Models from "./Models.svelte";
   import Performance from "./Performance.svelte";
   import Icon from "./Icon.svelte";
+  import VoiceSettings from "./VoiceSettings.svelte";
+  import { previewVoice, refreshVoice, voice } from "../voice/app-voice.svelte";
 
   let autostart = $state(false);
   let autostartError = $state("");
@@ -106,6 +108,15 @@
         </button>
       {/each}
     </div>
+  </section>
+
+  <section>
+    <VoiceSettings
+      readiness={voice.snapshot.readiness}
+      reason={voice.note || voice.snapshot.readinessReason}
+      onchange={refreshVoice}
+      onpreview={voice.previewing ? undefined : previewVoice}
+    />
   </section>
 
   <section>
@@ -246,7 +257,7 @@
   /* Theme picker */
   .themes {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(5, 1fr);
     gap: 8px;
   }
   .theme {

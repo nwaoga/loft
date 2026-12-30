@@ -9,17 +9,46 @@
   import Icon from "./Icon.svelte";
   import ChatOptions from "./ChatOptions.svelte";
   import History from "./History.svelte";
+  import VoiceControls from "./VoiceControls.svelte";
+  import VoiceIndicator from "./VoiceIndicator.svelte";
+  import { connectAsk, pressTalk, releaseTalk, stopVoice, voice } from "../voice/app-voice.svelte";
+  import { visualState } from "../voice/controller";
+  import { voicePrefs } from "../voice/prefs.svelte";
+  import type { AskOutcome } from "../voice/types";
 
   let {
     ready = true,
     hint = null,
     folders = null,
+    voiceUi = true,
   }: {
     ready?: boolean;
     /** What still has to happen before answers work, and the tab that fixes it. */
     hint?: { text: string; tab?: Tab } | null;
     folders?: FolderInfo[] | null;
+    /** False in the simulated demo, which brings its own voice controls. */
+    voiceUi?: boolean;
   } = $props();
+
+  const voiceOn = $derived(voiceUi && voicePrefs.enabled);
+  /** A transcript held for review, because a typed draft was in the box. */
+  let heard = $state("");
+
+  onMount(() => {
+    if (!voiceUi) return;
+    connectAsk({
+      session: () => chatSession,
+      async submit(text) {
+        heard = "";
+        // Never over a typed draft, and not before answers can be written.
+        if (question.trim() || !ready) {
+          heard = text;
+          return null;
+        }
+        return submit(text);
+      },
+    });
+  });
 
   function isSampleDocs(path: string): boolean {
     return path.replace(/\\/g, "/").endsWith("/sample-docs") || basename(path) === "sample-docs";
@@ -134,6 +163,8 @@
 
   /** Put a fresh, unsaved conversation on screen. Nothing saved is deleted. */
   function freshChat() {
+    stopVoice();
+    heard = "";
     chatSession++;
     turns = [];
     conversation = null;
@@ -148,6 +179,8 @@
    */
   async function openConversation(id: string, quiet = false) {
     if (busy) return;
+    stopVoice();
+    heard = "";
     try {
       const view = await getConversation(id);
       chatSession++;
@@ -221,9 +254,9 @@
    * `retry` has taken its turn off the screen, and the saved copy of that
    * turn is replaced too.
    */
-  async function submit(text?: string, again = false) {
+  async function submit(text?: string, again = false): Promise<AskOutcome | null> {
     const q = (text ?? question).trim();
-    if (!q || busy) return;
+    if (!q || busy) return null;
     drop.note = null; // asking a question clears the last drop note
     // Turns that never got an answer (stopped at once, failed) are not context;
     // and with "Remember conversation context" off, nothing is.
@@ -282,6 +315,17 @@
       writing = false;
       ui.asking = false;
     }
+    return { status: turn.status ?? "failed", answer: turn.answer };
+  }
+
+  /** A question asked by hand (typed, an example, a held transcript): any
+   *  voice turn ends first. While busy it does nothing, as before, and leaves
+   *  a spoken question's answer alone. */
+  function askByHand(text?: string) {
+    if (busy || !(text ?? question).trim()) return;
+    stopVoice();
+    heard = "";
+    submit(text);
   }
 
   /**
@@ -291,6 +335,7 @@
    */
   async function retry() {
     if (busy || !lastTurn) return;
+    stopVoice();
     const q = lastTurn.question;
     turns.pop();
     await submit(q, true);
@@ -326,6 +371,7 @@
 
   /** Start over. The conversation left behind stays in the chat history. */
   async function newChat() {
+    stopVoice(); // first: a spoken question is cancelled with its turn
     if (busy) await cancelAsk();
     freshChat();
     historyOpen = false;
@@ -335,7 +381,7 @@
   function onKey(e: KeyboardEvent) {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      submit();
+      askByHand();
     }
   }
 
@@ -613,6 +659,25 @@
     {/if}
     {#if openError}<div class="error small">{openError}</div>{/if}
 
+    {#if voiceOn}
+      <VoiceIndicator
+        state={visualState(voice.snapshot.turn, ui.asking)}
+        level={voice.snapshot.level}
+        starting={voice.snapshot.starting}
+        error={voice.snapshot.error}
+        visible={ui.expanded && ui.tab === "ask"}
+        onstop={stopVoice}
+      />
+      {#if voice.note}<div class="voice-note" role="status">{voice.note}</div>{/if}
+      {#if heard}
+        <div class="card heard" role="status">
+          <span>Heard: “{heard}”</span>
+          <button onclick={() => askByHand(heard)} disabled={busy || !ready}>Ask this</button>
+          <button onclick={() => (heard = "")}>Discard</button>
+        </div>
+      {/if}
+    {/if}
+
     <div class="field" class:busy>
       <textarea
         bind:this={inputEl}
@@ -638,11 +703,15 @@
           <Icon name="stop" size={13} />
         </button>
       {:else}
-        <button class="send" onclick={() => submit()} disabled={!ready || !question.trim()} aria-label="Ask" title="Ask (Enter)">
+        <button class="send" onclick={() => askByHand()} disabled={!ready || !question.trim()} aria-label="Ask" title="Ask (Enter)">
           <Icon name="arrow-up" size={16} stroke={2.4} />
         </button>
       {/if}
     </div>
+
+    {#if voiceOn}
+      <VoiceControls voice={voice.snapshot} asking={ui.asking} onpress={pressTalk} onrelease={releaseTalk} onstop={stopVoice} />
+    {/if}
 
     {#if turns.length}
       <div class="foot">
@@ -717,6 +786,20 @@
     color: var(--text);
     background: color-mix(in srgb, var(--accent) 16%, var(--field-bg));
     border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+  .voice-note {
+    font-size: 11.5px;
+    color: var(--text-faint);
+  }
+  .heard {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+  }
+  .heard span {
+    flex: 1;
   }
   .drop-note.warn {
     background: color-mix(in srgb, var(--danger, #e5484d) 14%, var(--field-bg));

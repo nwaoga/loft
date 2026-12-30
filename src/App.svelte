@@ -24,6 +24,12 @@
   import Settings from "./lib/components/Settings.svelte";
   import Usage from "./lib/components/Usage.svelte";
   import Icon from "./lib/components/Icon.svelte";
+  import VoiceIndicator from "./lib/components/VoiceIndicator.svelte";
+  import { refreshVoice, stopVoice, voice } from "./lib/voice/app-voice.svelte";
+  import { visualState } from "./lib/voice/controller";
+  import { voicePrefs } from "./lib/voice/prefs.svelte";
+  import { placement } from "./lib/placement.svelte";
+  import { untrack } from "svelte";
 
   let runtime = $state<RuntimeStatus | null>(null);
   let folders = $state<FolderInfo[] | null>(null);
@@ -104,6 +110,7 @@
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      stopVoice();
       if (isView(ui.tab)) ui.tab = tabBefore; // Esc backs out of Settings or Usage first
       else collapse();
     };
@@ -111,6 +118,21 @@
     cleanups.push(() => window.removeEventListener("keydown", onKey));
 
     return () => cleanups.forEach((fn) => fn());
+  });
+
+  // Closing the panel ends the voice interaction. Opening it asks the
+  // provider again, in case a microphone or voice has come or gone. With
+  // Voice off neither reaches the native side.
+  $effect(() => {
+    const open = ui.expanded;
+    untrack(() => (open ? refreshVoice() : stopVoice()));
+  });
+  // Nor does the microphone stay open behind another tab.
+  $effect(() => {
+    if (ui.tab === "ask") return;
+    untrack(() => {
+      if (voice.snapshot.starting || voice.snapshot.turn === "listening") stopVoice();
+    });
   });
 
   // Floating: the pill and the top of the panel are handles to drag the
@@ -272,6 +294,17 @@
         <span class="dot {indexing && ready ? 'loading' : statusClass}"></span>
         <span class="brand">Loft</span>
         <span class="hint">{indexing ? "Indexing…" : "Ask your files"}</span>
+        {#if voicePrefs.enabled}
+          <VoiceIndicator
+            variant="edge"
+            vertical={placement.value === "right" && windowStyle.value !== "floating"}
+            state={visualState(voice.snapshot.turn, ui.asking)}
+            level={voice.snapshot.level}
+            starting={voice.snapshot.starting}
+            error={voice.snapshot.error}
+            visible={!ui.expanded}
+          />
+        {/if}
       </button>
 
       <!-- Expanded panel -->
