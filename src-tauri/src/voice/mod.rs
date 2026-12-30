@@ -1,4 +1,4 @@
-//! Voice: push-to-talk capture and local recognition. The commands here are
+//! Voice: push-to-talk capture, local recognition and speaking. The commands here are
 //! the native half of `VoiceAdapter` (src/lib/voice/types.ts). Raw audio
 //! stays in this module, nothing said or heard is logged or stored, and no
 //! speech process runs unless the user has just asked for one.
@@ -6,6 +6,7 @@
 mod assets;
 mod audio;
 mod device;
+mod speech;
 mod stt;
 
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use device::Recording;
+use speech::Playback;
 
 /// Tells a turn's work to stop.
 #[derive(Default)]
@@ -48,6 +50,7 @@ struct Turn {
     id: String,
     cancel: Arc<Cancel>,
     recording: Option<Recording>,
+    playback: Option<Playback>,
 }
 
 pub struct Voice {
@@ -65,7 +68,7 @@ impl Voice {
     /// Make `id` the current turn, ending whatever the last one held.
     fn begin(&self, id: &str) -> Arc<Cancel> {
         let cancel = Arc::new(Cancel::default());
-        let previous = self.turn.lock().unwrap().replace(Turn { id: id.into(), cancel: cancel.clone(), recording: None });
+        let previous = self.turn.lock().unwrap().replace(Turn { id: id.into(), cancel: cancel.clone(), recording: None, playback: None });
         end(previous);
         cancel
     }
@@ -89,6 +92,7 @@ fn end(turn: Option<Turn>) {
     if let Some(turn) = turn {
         turn.cancel.cancel();
         drop(turn.recording); // closes the microphone
+        drop(turn.playback); // flushes what is queued and closes the speaker
     }
 }
 
@@ -131,6 +135,9 @@ pub fn voice_status(voice: State<Voice>) -> Status {
         status("missing-assets", "Speech files are not installed yet. Install them in Settings.".into())
     } else if let Some(problem) = device::microphone_problem() {
         status("unavailable", problem)
+    } else if let Some(problem) = speech::voice_problem() {
+        // Asking out loud still works; only the spoken reply is missing.
+        status("ready", format!("Ready to listen. {problem}"))
     } else {
         status("ready", String::new())
     }
@@ -224,6 +231,27 @@ pub async fn voice_finish_capture(voice: State<'_, Voice>, turn_id: String) -> R
     };
     let samples = tokio::task::spawn_blocking(move || recording.finish()).await.map_err(|e| e.to_string())??;
     stt::transcribe(&voice.dir, samples, &cancel).await
+}
+
+/// Read `text` aloud. Resolves when it has been said, or was cancelled.
+#[tauri::command]
+pub async fn voice_speak(voice: State<'_, Voice>, turn_id: String, text: String) -> Result<(), String> {
+    let cancel = voice.begin(&turn_id);
+    let wav = tokio::task::spawn_blocking(move || speech::synthesize(&text)).await.map_err(|e| e.to_string())?;
+    let (done, finished) = tokio::sync::oneshot::channel();
+    {
+        let mut turn = voice.turn.lock().unwrap();
+        // Stopped while the speech was being rendered: stay quiet.
+        let Some(turn) = turn.as_mut().filter(|t| t.id == turn_id && !cancel.is_cancelled()) else {
+            return Ok(());
+        };
+        turn.playback = Some(Playback::start(wav?, move |result| {
+            let _ = done.send(result);
+        }));
+    }
+    let result = finished.await.unwrap_or(Ok(()));
+    voice.cancel(&turn_id); // done with the speaker
+    result
 }
 
 /// Release whatever the turn holds. Safe to call twice, or for an old turn.

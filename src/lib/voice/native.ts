@@ -40,7 +40,7 @@ export function createNativeAdapter(enabled: () => boolean): NativeAdapter {
     },
     startCapture: (turnId) => invoke("voice_start_capture", { turnId }),
     finishCapture: (turnId) => invoke<string>("voice_finish_capture", { turnId }),
-    speak: () => Promise.reject(new Error("Spoken replies are not available yet.")),
+    speak: (turnId, plainText) => invoke("voice_speak", { turnId, text: plainText }),
     cancel: (turnId) => (isTauri() ? invoke("voice_cancel", { turnId }) : Promise.resolve()),
     onLevel: (listener) => subscribe<LevelEvent>("voice:level", listener),
     onCaptureEnded: (listener) => subscribe<CaptureEnded>("voice:ended", listener),

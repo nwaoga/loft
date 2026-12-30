@@ -2075,6 +2075,7 @@ pub fn run() {
             voice::voice_cancel_install,
             voice::voice_start_capture,
             voice::voice_finish_capture,
+            voice::voice_speak,
             voice::voice_cancel,
         ])
         .build(tauri::generate_context!())
