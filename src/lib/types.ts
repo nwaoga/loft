@@ -51,7 +51,7 @@ export interface FolderInfo {
 
 /** What happened to the files dropped on the window. Each list holds names. */
 export interface AddDocumentsResult {
-  /** Copied into the library and queued for indexing. */
+  /** Indexable files copied into the library; queued for indexing unless `libraryStopped`. */
   added: string[];
   /** Already in the library (same content): nothing to do. */
   duplicates: string[];
@@ -61,6 +61,10 @@ export interface AddDocumentsResult {
   foldersAdded: string[];
   /** Items that could not be read or copied, each as "name: why". */
   failed: string[];
+  /** Files went to a library whose indexing was stopped: they wait for Rebuild. */
+  libraryStopped: boolean;
+  /** Folders already in Loft whose indexing was stopped, and stays stopped. Not in `foldersAdded`. */
+  foldersStopped: string[];
 }
 
 export interface Source {

@@ -16,9 +16,12 @@ not be added.
 **Rebuild**, **Delete indexed data**, and **Remove** ask for confirmation first. **Stop
 indexing** ends the current run, or a folder still waiting to start. The folder then shows
 **Indexing stopped** and is left alone until you rebuild: launch, a returning embedding
-model, an embedding-model change, a picture-description change, a library drop, and
-`resume_interrupted` do not start it again. Dropped files are still copied into a stopped
-library; they are indexed when you rebuild. A picture-description change leaves pictures
+model, an embedding-model change, a picture-description change, a library drop, adding the
+same folder again (by dropping it or with **Add a folder**), and `resume_interrupted` do
+not start it again. Dropped files are still copied into a stopped library; they are indexed
+when you rebuild. In both cases the drop message says that indexing waits for Rebuild. A
+folder whose index was deleted is still indexed again when it is added again.
+A picture-description change leaves pictures
 in a stopped folder as they are. A model change still clears the old vectors, so a stopped
 folder stays stopped with an empty index until Rebuild.
 
@@ -30,20 +33,37 @@ index** in Folders).
 
 What happens when something goes wrong part-way:
 
-- **The embedding model stops answering.** The file being indexed is not stored at all, so it
-  cannot be left half-indexed and then skipped as unchanged. The run ends with an error, and
+- **The embedding model stops answering.** Nothing new is stored for the file being indexed
+  (a version indexed earlier stays as it was), so it cannot be left half-indexed and then
+  skipped as unchanged. The run ends with an error, and
   when the model is running again the folder is indexed again on its own.
 - **A chunk is too long for the embedding model.** The model takes up to 2,048 tokens at a
   time, enough for a full chunk of even the densest tables and code. If it still refuses a
   chunk, the chunk is split into smaller ones. Text it refuses for another reason is
-  shortened or left out.
+  shortened or left out. On OpenVINO the limit stays at 512 tokens and longer chunks are split.
+- **Dense text was indexed by an older version.** Earlier versions accepted only 512 tokens
+  at a time. A longer chunk, common in tables, logs and code, was embedded from its first
+  600 bytes or left out. The first time this version opens such an index, it marks the files
+  likely affected: those with a chunk estimated to be near or over that limit, those where
+  two neighbouring chunks lack their usual overlap, and plain-text files whose chunks hold
+  less than half the file. The next scan reads each marked file again and asks the model for
+  the exact length of its chunks. Only chunks that were too long or missing are embedded;
+  the rest keep their vectors. PDFs and pictures are refreshed from the text already stored,
+  so OCR and picture descriptions are not run again. The old chunks stay searchable until
+  the new ones replace them. Stopped folders are not started; Rebuild covers them. If the
+  model cannot give exact lengths, every chunk long enough to have been over the limit is
+  embedded again. The
+  version is kept in the index as `embed_index_version`, and a new index, or one rebuilt for
+  another embedding model, starts out current.
 - **Part of the folder cannot be opened** (a network share that dropped, a cloud folder that
   is offline, a permission error). Files that were indexed from there are kept, not treated
   as deleted, and the folder says so.
 - **The folder or its drive is missing** (an unplugged disk, a path that is not there at
   launch). The folder shows **Folder not found.** When the path is available again, Loft
   starts watching and indexing it on its own. A folder you stopped, or whose index you
-  deleted, stays that way until you rebuild.
+  deleted, stays that way until you rebuild. Rebuild then starts watching it again if it
+  was not being watched. If the path is still missing when you rebuild, Loft starts
+  watching and indexing once it returns.
 - **A file cannot be read as its type** (a damaged or password-protected document). Loft
   remembers that against the file's contents and does not try again until the file changes.
   The folder goes on saying how many files could not be read.
@@ -79,7 +99,8 @@ A picture with no readable text is not indexed.
 - At most 150 pages of one PDF are read by OCR (about 0.3 s a page).
 - OCR reads text, not content: a photo, chart or diagram without words in it is only found
   when picture descriptions are on (below).
-- Files that had no readable text before this was added are read again on the next launch.
+- Files that had no readable text before this was added are read again on the next launch,
+  except in stopped folders, which wait for Rebuild.
 
 Similarity alone cannot tell an unrelated question from a real one on a small folder (the
 scores overlap), so the similarity floor only filters the clearly unrelated and the model does
@@ -123,7 +144,9 @@ finds a chart that has no words on it. Off by default.
   mountains", "a bar chart with four coloured bars") and invents details if allowed to go on,
   so its reply is cut back to its first two sentences and stored as "Automatic description
   (may be imprecise)". Do not rely on it for what a chart's numbers are.
-- Turning it on, off, or changing the model reads every indexed picture again.
+- Turning it on, off, or changing the model reads the indexed pictures again. Folders whose
+  indexing you stopped, or whose index you deleted, are left alone: a stopped folder keeps
+  its pictures as they were, and both pick up the new setting when you rebuild them.
 - Pictures inside PDFs and Office files are not described.
 
 ### Context usage

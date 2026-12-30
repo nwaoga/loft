@@ -157,9 +157,25 @@
     const n = (list: string[], one: (name: string) => string, many: (count: number) => string) =>
       list.length === 1 ? one(list[0]) : many(list.length);
     const parts: string[] = [];
-    if (r.added.length) parts.push(n(r.added, (f) => `Queued ${f} for indexing.`, (c) => `Queued ${c} files for indexing.`));
+    if (r.added.length && r.libraryStopped)
+      parts.push(
+        n(
+          r.added,
+          (f) => `Kept ${f} in the library. Indexing there is stopped, so it will be indexed after you rebuild the library.`,
+          (c) => `Kept ${c} files in the library. Indexing there is stopped, so they will be indexed after you rebuild the library.`,
+        ),
+      );
+    else if (r.added.length) parts.push(n(r.added, (f) => `Queued ${f} for indexing.`, (c) => `Queued ${c} files for indexing.`));
     if (r.foldersAdded.length)
       parts.push(n(r.foldersAdded, (f) => `Added folder ${f}.`, (c) => `Added ${c} folders.`));
+    if (r.foldersStopped.length)
+      parts.push(
+        n(
+          r.foldersStopped,
+          (f) => `Folder ${f} is already in Loft and its indexing stays stopped until you rebuild it.`,
+          (c) => `${c} folders are already in Loft and their indexing stays stopped until you rebuild them.`,
+        ),
+      );
     if (r.storedOnly.length)
       parts.push(n(r.storedOnly, (f) => `Kept ${f} without indexing it.`, (c) => `Kept ${c} files without indexing them.`));
     if (r.duplicates.length)

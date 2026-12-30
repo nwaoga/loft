@@ -16,7 +16,8 @@ use crate::store::{Hit, Store};
 
 /// How many nearest chunks to pull from the index.
 pub const TOP_K: usize = 6;
-/// Best hit below this cosine similarity => "nothing relevant found", without
+/// Best hit below this cosine similarity => nothing is chosen by meaning, and
+/// without a keyword hit either the answer is "nothing relevant found", without
 /// calling the chat model. This is the floor for Nomic Embed, and the default
 /// for a model whose catalog entry gives none (`minScore`).
 ///
@@ -27,15 +28,17 @@ pub const TOP_K: usize = 6;
 /// |----------------|-------------|-------------|-------|
 /// | Nomic Embed    | 0.47 - 0.58 | 0.57 - 0.84 | 0.45  |
 /// | EmbeddingGemma | 0.00 - 0.19 | 0.25 - 0.75 | 0.20  |
-/// | BGE-M3         | 0.24 - 0.41 | 0.45 - 0.71 | 0.42  |
+/// | BGE-M3         | 0.24 - 0.44 | 0.46 - 0.76 | 0.42  |
 ///
 /// With Nomic the two overlap: the floor only removes the clearly unrelated,
 /// and in the overlap the chat model is told to say when the excerpts do not
 /// hold the answer. Nomic's floor applied to EmbeddingGemma threw away most
-/// answerable questions. BGE-M3 was measured the same way on `sample-docs`
-/// (dense FlagEmbedding / BAAI/bge-m3); a GGUF/`llama-server` re-check is
-/// still worth doing. `select_context` keeps scores at or above the floor, so
-/// the default `MIN_SCORE` of 0.45 would have dropped answerable hits below 0.45.
+/// answerable questions. BGE-M3's floor was first chosen from the dense
+/// weights (FlagEmbedding / BAAI/bge-m3). The ranges above are from a re-check
+/// through the GGUF/`llama-server` path, which kept 0.42: 19 of 20 unrelated
+/// questions scored below it. `select_context` keeps scores at or above the
+/// floor, and the excerpt holding the answer can score below the best match
+/// (0.43 in that re-check), so the default `MIN_SCORE` of 0.45 would drop it.
 pub const MIN_SCORE: f32 = 0.45;
 /// How many chunks to pull by keyword, next to the nearest by meaning: the
 /// ones holding a name, number or code from the question as written.

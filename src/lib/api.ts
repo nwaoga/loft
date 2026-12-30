@@ -776,15 +776,28 @@ export async function addFolder(): Promise<FolderInfo | null> {
  */
 export async function addDocuments(paths: string[]): Promise<AddDocumentsResult> {
   if (isTauri()) return invoke<AddDocumentsResult>("add_documents", { paths });
-  // Preview: pretend the drop added a file to a mock library folder.
-  const names = paths.map((p) => p.split(/[\\/]/).pop() || p);
-  let lib = mockFolders.find((f) => f.path.endsWith("Library"));
-  if (!lib) {
-    lib = { id: "lib", path: "~/Loft/Library", status: "ready", fileCount: 0, chunkCount: 0, isLibrary: true };
-    mockFolders = [...mockFolders, lib];
+  // Preview: a path that names a mock folder is that folder dropped again;
+  // anything else is a file added to a mock library folder.
+  const name = (p: string) => p.split(/[\\/]/).pop() || p;
+  const result: AddDocumentsResult = {
+    added: [], duplicates: [], storedOnly: [], foldersAdded: [], failed: [], libraryStopped: false, foldersStopped: [],
+  };
+  for (const p of paths) {
+    const known = mockFolders.find((f) => f.path === p);
+    if (known) {
+      (known.status === "stopped" ? result.foldersStopped : result.foldersAdded).push(name(p));
+      continue;
+    }
+    let lib = mockFolders.find((f) => f.path.endsWith("Library"));
+    if (!lib) {
+      lib = { id: "lib", path: "~/Loft/Library", status: "ready", fileCount: 0, chunkCount: 0, isLibrary: true };
+      mockFolders = [...mockFolders, lib];
+    }
+    result.libraryStopped = lib.status === "stopped";
+    if (!result.libraryStopped) lib.fileCount += 1;
+    result.added.push(name(p));
   }
-  lib.fileCount += names.length;
-  return { added: names, duplicates: [], storedOnly: [], foldersAdded: [], failed: [] };
+  return result;
 }
 
 /**

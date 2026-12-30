@@ -135,8 +135,11 @@ Smaller changes that came out of testing, worth knowing about:
   1,613 tokens with no errors in the engine log. The larger batch was also tried directly
   on Intel graphics and on the CPU. **Not verified:** BGE-M3, CUDA, Metal and OpenVINO. On
   the CPU here, four of the densest chunks took 3 to 6 seconds, so a request of 16 such
-  chunks is slow and Stop waits for it. Files indexed before this change keep their old
-  vectors until they change or the folder is rebuilt.
+  chunks is slow and Stop waits for it. Files indexed before this change are now refreshed
+  once if they look affected (`store.rs` `upgrade_embeddings`, `refresh.rs`; see
+  [docs/how-it-works.md](docs/how-it-works.md) and [docs/known-gaps.md](docs/known-gaps.md)).
+  That refresh has unit tests and a step in `dense_text_is_embedded_whole`; the checks
+  above were made before it was added.
 - Added 24 December 2026, branch `keyword-search-markdown-setup`: three features. Keyword
   search has since been run in the app with real models on `sample-docs` (below); the other
   two have not been run in the app with a model yet.

@@ -9,8 +9,8 @@
 //!
 //! Folder statuses: `pending` (waiting to be indexed), `indexing`, `ready`,
 //! `error`, `idle` (the user deleted its index — left alone until they
-//! ask for a re-index), and `stopped` (the user stopped indexing — left
-//! alone until they ask for a re-index).
+//! ask for a re-index or add the folder again), and `stopped` (the user
+//! stopped indexing — left alone until they ask for a re-index).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,6 +43,10 @@ pub struct IndexState {
     /// Soft notes (partial index, etc.) — not failures.
     notes: Mutex<HashMap<i64, String>>,
     watchers: Mutex<HashMap<i64, notify::RecommendedWatcher>>,
+    /// Folders whose path was missing when Rebuild was asked for. The poller
+    /// for missing folders takes these in, so a path that returns before the
+    /// poller saw it gone is still picked up.
+    awaiting_path: Mutex<HashSet<i64>>,
     watch_tx: UnboundedSender<i64>,
 }
 
@@ -57,6 +61,7 @@ impl IndexState {
                 errors: Mutex::new(HashMap::new()),
                 notes: Mutex::new(HashMap::new()),
                 watchers: Mutex::new(HashMap::new()),
+                awaiting_path: Mutex::new(HashSet::new()),
                 watch_tx,
             },
             watch_rx,
@@ -153,7 +158,7 @@ fn picture_describer(app: &AppHandle) -> Option<crate::vision::Describer> {
     }))
 }
 
-/// Read every indexed picture again: called when picture descriptions are
+/// Read the indexed pictures again: called when picture descriptions are
 /// turned on, off, or switched to another model. Returns how many pictures.
 /// Stopped and idle folders keep their existing picture records.
 pub fn reread_pictures(app: &AppHandle) -> Result<usize, String> {
@@ -294,6 +299,11 @@ async fn run_job(app: &AppHandle, folder_id: i64, force: bool, cancel: Arc<Atomi
         }
         return;
     }
+    // Before the embedding check, so a Rebuild asked for while no model is
+    // running still gets its watcher.
+    if force {
+        watch_for_rebuild(app, folder_id, &folder.path);
+    }
     let Some(target) = embed_target(app) else {
         set_status(app, folder_id, "pending");
         set_note(app, folder_id, None);
@@ -408,7 +418,7 @@ mod note_tests {
     use super::{
         auto_index_on_embed_ready, folders_returned_from_missing, left_alone_until_rebuild,
         missing_folder_ids, needs_resuming, pictures_to_reread, process_drop, run_note,
-        should_index_library_after_drop, should_reindex_after_picture_change, status_after_user_cancel,
+        should_index_when_added, should_reindex_after_picture_change, status_after_user_cancel,
     };
 
     #[test]
@@ -495,10 +505,10 @@ mod note_tests {
 
     #[test]
     fn a_drop_does_not_reindex_a_stopped_library() {
-        assert!(!should_index_library_after_drop("stopped"));
-        assert!(should_index_library_after_drop("idle"));
-        assert!(should_index_library_after_drop("ready"));
-        assert!(should_index_library_after_drop("pending"));
+        assert!(!should_index_when_added("stopped"));
+        assert!(should_index_when_added("idle"));
+        assert!(should_index_when_added("ready"));
+        assert!(should_index_when_added("pending"));
 
         let db = std::env::temp_dir().join(format!(
             "loft-drop-stop-{}-{}.db",
@@ -538,14 +548,14 @@ mod note_tests {
 
         let row = store.folder(library_id).unwrap().unwrap();
         assert_eq!(row.status, "stopped");
-        assert!(!should_index_library_after_drop(&row.status));
+        assert!(!should_index_when_added(&row.status));
 
         // Delete Index leaves the library idle; a later duplicate drop still
         // asks for indexing so the missing records can be recovered.
         store.set_folder_status(library_id, "idle").unwrap();
         let idle = store.folder(library_id).unwrap().unwrap();
         assert_eq!(idle.status, "idle");
-        assert!(should_index_library_after_drop(&idle.status));
+        assert!(should_index_when_added(&idle.status));
 
         drop(store);
         let _ = std::fs::remove_file(&db);
@@ -659,6 +669,80 @@ mod note_tests {
     }
 
     #[test]
+    fn adding_a_stopped_folder_again_leaves_it_stopped() {
+        use super::{index_library_after_drop, register_folder, AddDocumentsResult};
+        let db = std::env::temp_dir().join(format!("loft-readd-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let store = crate::store::Store::open(&db).unwrap();
+
+        let (id, index) = register_folder(&store, "/docs").unwrap();
+        assert!(index, "a new folder is indexed");
+        for status in ["pending", "indexing", "ready", "error", "idle"] {
+            store.set_folder_status(id, status).unwrap();
+            assert_eq!(register_folder(&store, "/docs").unwrap(), (id, true), "{status}");
+        }
+        store.set_folder_status(id, "stopped").unwrap();
+        assert_eq!(register_folder(&store, "/docs").unwrap(), (id, false));
+        assert_eq!(store.folder(id).unwrap().unwrap().status, "stopped");
+
+        // The drop's result says when the library was left stopped.
+        let mut result = AddDocumentsResult { added: vec!["note.txt".into()], ..Default::default() };
+        assert!(index_library_after_drop(&mut result, Some("ready")));
+        assert!(!result.library_stopped);
+        assert!(!index_library_after_drop(&mut result, None));
+        assert!(!result.library_stopped);
+        assert!(!index_library_after_drop(&mut result, Some("stopped")));
+        result.folders_stopped.push("docs".into());
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["added"][0], "note.txt");
+        assert_eq!(json["libraryStopped"], true);
+        assert_eq!(json["foldersStopped"][0], "docs");
+        assert!(json["foldersAdded"].as_array().unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn rebuild_starts_a_watcher_the_folder_lacks() {
+        use super::{left_alone_returned_from_missing, rebuild_watch, RebuildWatch};
+        use std::collections::HashSet;
+        let root = std::env::temp_dir().join(format!("loft-rebuild-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("drive");
+        let path = dir.to_string_lossy().into_owned();
+        let store = crate::store::Store::open(&root.join("index.db")).unwrap();
+        let id = store.add_folder(&path).unwrap();
+
+        // Missing at Rebuild, with or without a leftover watcher.
+        assert_eq!(rebuild_watch(false, &path), RebuildWatch::WaitForPath);
+        assert_eq!(rebuild_watch(true, &path), RebuildWatch::WaitForPath);
+
+        // The path returns before the poller saw it gone: what Rebuild noted
+        // is enough for it to be picked up.
+        store.set_folder_status(id, "error").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let folders = store.list_folders().unwrap();
+        let noted = HashSet::from([id]);
+        assert_eq!(folders_returned_from_missing(&folders, &noted).len(), 1);
+        assert!(left_alone_returned_from_missing(&folders, &noted).is_empty());
+
+        // A stopped folder that returns loses its old watcher, and is not resumed.
+        store.set_folder_status(id, "stopped").unwrap();
+        let folders = store.list_folders().unwrap();
+        assert_eq!(left_alone_returned_from_missing(&folders, &noted), vec![id]);
+        assert!(left_alone_returned_from_missing(&folders, &HashSet::new()).is_empty());
+        assert!(folders_returned_from_missing(&folders, &noted).is_empty());
+
+        assert_eq!(rebuild_watch(false, &path), RebuildWatch::Start);
+        assert_eq!(rebuild_watch(true, &path), RebuildWatch::Keep, "no second watcher");
+
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn source_tree_includes_sample_docs() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -718,6 +802,43 @@ pub fn start_watcher(app: &AppHandle, folder_id: i64, path: &str) {
     }
 }
 
+fn is_watched(app: &AppHandle, folder_id: i64) -> bool {
+    app.state::<AppState>().index.watchers.lock().unwrap().contains_key(&folder_id)
+}
+
+/// What Rebuild does about a folder's file watcher.
+#[derive(Debug, PartialEq)]
+enum RebuildWatch {
+    /// It has one already.
+    Keep,
+    /// It has none: its path was missing at launch, or went away since.
+    Start,
+    /// Its path is missing. Watching starts when the path returns.
+    WaitForPath,
+}
+
+fn rebuild_watch(watched: bool, path: &str) -> RebuildWatch {
+    if !folder_path_available(path) {
+        RebuildWatch::WaitForPath
+    } else if watched {
+        RebuildWatch::Keep
+    } else {
+        RebuildWatch::Start
+    }
+}
+
+/// Make sure a folder being rebuilt is watched for later changes.
+fn watch_for_rebuild(app: &AppHandle, folder_id: i64, path: &str) {
+    match rebuild_watch(is_watched(app, folder_id), path) {
+        RebuildWatch::Keep => {}
+        RebuildWatch::Start => start_watcher(app, folder_id, path),
+        RebuildWatch::WaitForPath => {
+            stop_watcher(app, folder_id); // one left over from before the path went
+            app.state::<AppState>().index.awaiting_path.lock().unwrap().insert(folder_id);
+        }
+    }
+}
+
 fn stop_watcher(app: &AppHandle, folder_id: i64) {
     let state = app.state::<AppState>();
     state.index.watchers.lock().unwrap().remove(&folder_id);
@@ -760,7 +881,8 @@ pub fn spawn_debouncer(app: AppHandle, mut rx: UnboundedReceiver<i64>) {
 
 /// Called whenever the embedding server becomes ready (app start, or a model
 /// switch): make the vector table match the model, then bring every folder up
-/// to date. A model change resets the index, so those passes re-embed everything.
+/// to date except idle and stopped ones. A model change resets the index, so
+/// those passes re-embed everything.
 ///
 /// Returns false when the index could not be prepared (the probe failed, say),
 /// so the caller knows to try again the next time the server is ready.
@@ -875,6 +997,24 @@ fn folders_returned_from_missing(
         .collect()
 }
 
+/// Idle and stopped folders whose path was missing and is back. They are not
+/// resumed, but a watcher from before the path went no longer works, so it
+/// is dropped and a later Rebuild starts a new one.
+fn left_alone_returned_from_missing(
+    folders: &[crate::store::FolderRow],
+    previously_missing: &HashSet<i64>,
+) -> Vec<i64> {
+    folders
+        .iter()
+        .filter(|folder| {
+            previously_missing.contains(&folder.id)
+                && left_alone_until_rebuild(&folder.status)
+                && folder_path_available(&folder.path)
+        })
+        .map(|folder| folder.id)
+        .collect()
+}
+
 /// Watch for a drive or folder that was missing at launch, or disappeared
 /// later, and pick it up when the path is available again.
 pub fn spawn_missing_folder_watch(app: AppHandle) {
@@ -891,7 +1031,11 @@ pub fn spawn_missing_folder_watch(app: AppHandle) {
                 let rows = state.store.lock().unwrap().list_folders().unwrap_or_default();
                 rows
             };
+            missing.extend(app.state::<AppState>().index.awaiting_path.lock().unwrap().drain());
             let returned = folders_returned_from_missing(&folders, &missing);
+            for folder_id in left_alone_returned_from_missing(&folders, &missing) {
+                stop_watcher(&app, folder_id);
+            }
             missing = missing_folder_ids(&folders);
             if returned.is_empty() {
                 continue;
@@ -933,9 +1077,11 @@ fn should_reindex_after_picture_change(status: &str) -> bool {
     !left_alone_until_rebuild(status)
 }
 
-/// A drop may copy files into the library, but a stopped library stays
-/// stopped until Rebuild. Idle libraries still recover after Delete Index.
-fn should_index_library_after_drop(status: &str) -> bool {
+/// A drop may copy files into the library, and a folder already in Loft may
+/// be dropped or picked again, but a stopped folder stays stopped until
+/// Rebuild. New folders (`pending`) are indexed, and idle ones still recover
+/// after Delete Index.
+fn should_index_when_added(status: &str) -> bool {
     status != "stopped"
 }
 
@@ -990,7 +1136,10 @@ pub async fn add_folder(app: AppHandle) -> Result<Option<FolderInfo>, String> {
         (id, folder_info(&state, row))
     };
     start_watcher(&app, folder_id, &path);
-    request_index(&app, folder_id, false);
+    // The picker can hand back a folder that is already in Loft.
+    if should_index_when_added(&info.status) {
+        request_index(&app, folder_id, false);
+    }
     emit_changed(&app);
     Ok(Some(info))
 }
@@ -1001,7 +1150,8 @@ pub async fn add_folder(app: AppHandle) -> Result<Option<FolderInfo>, String> {
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AddDocumentsResult {
-    /// Files copied into the library and queued for indexing.
+    /// Indexable files copied into the library. They are queued for indexing
+    /// unless `library_stopped`.
     pub added: Vec<String>,
     /// Files already in the library (same content): nothing to do.
     pub duplicates: Vec<String>,
@@ -1011,6 +1161,37 @@ pub struct AddDocumentsResult {
     pub folders_added: Vec<String>,
     /// Items that could not be read or copied, each as "name: why".
     pub failed: Vec<String>,
+    /// Files went to a library whose indexing was stopped: they wait for Rebuild.
+    pub library_stopped: bool,
+    /// Folders already in Loft whose indexing was stopped, and stays stopped.
+    /// They are not listed in `folders_added`.
+    pub folders_stopped: Vec<String>,
+}
+
+/// What became of one dropped folder.
+enum DroppedFolder {
+    Added(String),
+    /// Already in Loft and stopped, so left alone.
+    Stopped(String),
+}
+
+/// Register `path` (or find it, if it is already registered) and say whether
+/// it should be indexed now.
+fn register_folder(store: &crate::store::Store, path: &str) -> Result<(i64, bool), String> {
+    let id = store.add_folder(path)?;
+    let row = store.folder(id)?.ok_or("folder vanished")?;
+    Ok((id, should_index_when_added(&row.status)))
+}
+
+/// Whether the library should be indexed after a drop, noting in `result`
+/// when it was left stopped.
+fn index_library_after_drop(result: &mut AddDocumentsResult, status: Option<&str>) -> bool {
+    let Some(status) = status else {
+        return false; // removed in the meantime
+    };
+    let index = should_index_when_added(status);
+    result.library_stopped = !index;
+    index
 }
 
 fn file_name(path: &Path) -> String {
@@ -1091,16 +1272,19 @@ fn copy_into_library(library: &Path, src: &Path) -> Result<Copied, String> {
 
 /// Register `path` as its own watched folder (used when a folder is dropped:
 /// its tree stays where it is rather than being copied into the library).
-fn add_watched_folder(app: &AppHandle, path: &Path) -> Result<String, String> {
+fn add_watched_folder(app: &AppHandle, path: &Path) -> Result<DroppedFolder, String> {
     let path_str = path.to_string_lossy().into_owned();
-    let folder_id = {
+    let (folder_id, index) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
-        store.add_folder(&path_str)?
+        register_folder(&store, &path_str)?
     };
     start_watcher(app, folder_id, &path_str);
+    if !index {
+        return Ok(DroppedFolder::Stopped(file_name(path)));
+    }
     request_index(app, folder_id, false);
-    Ok(file_name(path))
+    Ok(DroppedFolder::Added(file_name(path)))
 }
 
 /// Make sure the library exists on disk and is registered as a watched
@@ -1128,12 +1312,13 @@ fn ensure_library(app: &AppHandle) -> Result<i64, String> {
 /// Files (and folders) dropped on the window: copy each loose file into the
 /// Loft library and queue it for indexing; add dropped folders in place as
 /// their own watched folders. The library is an ordinary watched folder, so
-/// the existing pipeline does the indexing.
+/// the existing pipeline does the indexing. A stopped library or folder stays
+/// stopped.
 #[tauri::command]
 pub async fn add_documents(app: AppHandle, paths: Vec<String>) -> Result<AddDocumentsResult, String> {
     // Copying and hashing large drops must not block the async index workers.
     let worker = app.clone();
-    let (result, library_id) = tokio::task::spawn_blocking(move || {
+    let (mut result, library_id) = tokio::task::spawn_blocking(move || {
         let library_dir = worker.state::<AppState>().library_dir.clone();
         process_drop(
             paths,
@@ -1153,7 +1338,7 @@ pub async fn add_documents(app: AppHandle, paths: Vec<String>) -> Result<AddDocu
             let row = state.store.lock().unwrap().folder(id).ok().flatten();
             row.map(|folder| folder.status)
         };
-        if status.as_deref().is_some_and(should_index_library_after_drop) {
+        if index_library_after_drop(&mut result, status.as_deref()) {
             request_index(&app, id, false);
         }
     }
@@ -1165,7 +1350,7 @@ fn process_drop(
     paths: Vec<String>,
     library_dir: &Path,
     ensure: impl Fn() -> Result<i64, String>,
-    watch: impl Fn(&Path) -> Result<String, String>,
+    watch: impl Fn(&Path) -> Result<DroppedFolder, String>,
 ) -> (AddDocumentsResult, Option<i64>) {
     let mut result = AddDocumentsResult::default();
     let library = std::cell::OnceCell::new();
@@ -1183,7 +1368,8 @@ fn process_drop(
         };
         if meta.is_dir() {
             match watch(&src) {
-                Ok(folder) => result.folders_added.push(folder),
+                Ok(DroppedFolder::Added(folder)) => result.folders_added.push(folder),
+                Ok(DroppedFolder::Stopped(folder)) => result.folders_stopped.push(folder),
                 Err(e) => result.failed.push(format!("{name}: {e}")),
             }
             continue;
@@ -1227,9 +1413,16 @@ fn drop_routes_folders_and_rechecks_existing_library_files() {
     let library = root.join("Library");
     let path = |p: &Path| p.to_string_lossy().into_owned();
     let (folders, job) = process_drop(
-        vec![path(&root)], &library, || panic!("folder-only drop"), |p| Ok(file_name(p)),
+        vec![path(&root)], &library, || panic!("folder-only drop"), |p| Ok(DroppedFolder::Added(file_name(p))),
     );
     assert_eq!(folders.folders_added, vec![file_name(&root)]);
+    assert!(folders.folders_stopped.is_empty());
+    assert_eq!(job, None);
+    let (again, job) = process_drop(
+        vec![path(&root)], &library, || panic!("folder-only drop"), |p| Ok(DroppedFolder::Stopped(file_name(p))),
+    );
+    assert_eq!(again.folders_stopped, vec![file_name(&root)]);
+    assert!(again.folders_added.is_empty());
     assert_eq!(job, None);
 
     std::fs::create_dir(&library).unwrap();

@@ -22,10 +22,11 @@ to check the rest on other hardware and operating systems.
   AppImage) is in [HANDOVER.md](../HANDOVER.md). How to build is in [Building](building.md).
   Still open: Wayland, a machine with a GPU, arm64, and installing those packages with a
   package manager.
-- **Not exercised by any test:** the native Add-folder dialog, the remove-folder button,
+- **Not exercised by any test:** the native Add-folder dialog,
   clicking a source to open it, clicking the tray icon (it needs a real click), turning on
   Launch at login (only allowed in an installed build), and installing from the installers
-  (they are built; the installed copy has not been run through a package manager).
+  (they are built; the installed copy has not been run through a package manager). The
+  remove-folder button and its confirmation are now used by `scripts/smoke-ui.js`.
 - **The NPU has been run on one machine, with one model.** See
   [OpenVINO and the NPU](engines.md#openvino-and-the-npu-what-experimental-means-here).
 - **CUDA was run on one laptop, OpenVINO on two.** `fetch-llama cuda` /
@@ -41,7 +42,8 @@ to check the rest on other hardware and operating systems.
   the GGUF/`llama-server` path kept 0.42: unrelated questions scored 0.24 to 0.44 (19 of 20
   below the floor) and answerable ones 0.46 to 0.76. Short lookups of a name or code often
   score lower and rely on keyword search. BGE-M3 was not run inside the app.
-- **Keyword search has been run with real models only on the sample folder.** In the app,
+- **Keyword search has been run with real models only on the sample folder and a made-up
+  one** (the 80-file check further down). In the app,
   a question naming an account number that one file holds cited that file although its
   similarity was below the floor, and off-topic questions were still declined. It has not
   been measured on a real folder, and the one-time full-text build for an existing large
@@ -68,14 +70,25 @@ to check the rest on other hardware and operating systems.
   tried), so keeping those files is tested on the rule alone. A folder on a drive
   that is missing at launch is picked up when the path returns, unless that folder is stopped
   or its index was deleted; that resume is unit-tested against a temporary folder, not by
-  unplugging a real drive.
-- **Dense text indexed before the larger embedding batch keeps its old vectors.** Tables of
+  unplugging a real drive. So is the choice to start watching again on Rebuild.
+- **The one-time refresh of dense text in older indexes can miss some files.** Tables of
   figures, logs and code often took more than the 512 tokens the embedding server accepted,
   so their vectors described only the start of each chunk, or the chunk was left out. The
-  limit is now 2,048 tokens, but files already indexed change only when they are edited or
-  the folder is rebuilt. The larger limit was tried with Nomic and EmbeddingGemma on Vulkan
-  and the CPU, not with BGE-M3, CUDA or Metal. OpenVINO keeps 512, and there long chunks are
-  split into smaller ones. Very dense text is slow to embed on the CPU, and Stop waits for
+  limit is now 2,048 tokens, and Loft refreshes the files of an older index that look
+  affected. Older indexes kept no record of which chunks those were, so files are chosen by
+  estimating token counts from the stored text. On about 670 sample chunks the estimate
+  caught 237 of 241 over-long chunks for Nomic and 134 of 142 for EmbeddingGemma, and none
+  of the missed ones was over 600 tokens. German prose with Nomic was one miss. BGE-M3 uses
+  the higher of the two estimates and was not measured. A chunk that was left out is found
+  only if another chunk marks its file, if the chunks on either side no longer overlap, or
+  if a plain-text file lost more than half its text. Chunks left out of PDFs and pictures
+  are not recovered, because those are refreshed from stored text. Some unaffected files are
+  read again and have their tokens counted. An index with many dense files can take a
+  while to refresh, especially on the CPU, and choosing the files reads every stored chunk
+  once at launch. The refresh is covered by unit tests and by the real-model test
+  `dense_text_is_embedded_whole`. Rebuild covers anything missed. The larger limit was tried with Nomic and
+  EmbeddingGemma on Vulkan and the CPU, not with BGE-M3, CUDA or Metal. OpenVINO keeps 512,
+  and there long chunks are split into smaller ones. Very dense text is slow to embed on the CPU, and Stop waits for
   the request in progress. A question close to the 2,000-character limit that is nearly all
   digits or symbols can still be too long to embed.
 - **Chat history has only been tested with dozens of conversations**, not thousands; search

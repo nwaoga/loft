@@ -23,6 +23,7 @@ mod opener;
 mod parse;
 mod power;
 mod rag;
+mod refresh;
 mod runtime;
 mod store;
 mod usage;
@@ -696,7 +697,8 @@ fn dev_set_power(state: State<AppState>, source: PowerSource) -> Result<(), Stri
 }
 
 /// Turn picture descriptions on (with the model `id`) or off (`None`), and
-/// read the indexed pictures again so the index matches the setting.
+/// read the indexed pictures again so the index matches the setting. Stopped
+/// and idle folders are left alone.
 #[tauri::command]
 fn set_picture_model(app: AppHandle, id: Option<String>) -> Result<(), String> {
     {
@@ -1826,13 +1828,19 @@ pub fn run() {
             let tray_only = selection.tray_only;
             let inference_settings = selection.inference.clone();
             let catalog = load_catalog();
-            let store = store::Store::open(&data.join("loft.db"))
+            let mut store = store::Store::open(&data.join("loft.db"))
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             // Files that had no readable text under older parsers get another go.
             if let Ok(n) = store.upgrade_parsers(parse::PARSER_VERSION) {
                 if n > 0 {
                     eprintln!("Loft: {n} files with no text will be read again (better parsers)");
                 }
+            }
+            // Dense files embedded under the old 512-token limit are refreshed.
+            match store.upgrade_embeddings(refresh::EMBED_INDEX_VERSION) {
+                Ok(0) => {}
+                Ok(n) => eprintln!("Loft: {n} files with dense text will be embedded again"),
+                Err(err) => eprintln!("Loft: could not look for files to embed again: {err}"),
             }
             // The Loft library: a folder Loft owns, where files dropped on the
             // window are kept and indexed. It is registered as an ordinary

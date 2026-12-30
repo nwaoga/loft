@@ -20,7 +20,10 @@ Ctrl/Cmd+Shift+Space summons the notch.
 On a folder, **Rebuild**, **Delete indexed data**, and **Remove** ask for confirmation.
 **Stop indexing** ends a run that is in progress or still waiting. The folder then shows
 **Indexing stopped** and stays that way until you rebuild it. Dropping files still copies
-them into a stopped library; they are indexed when you rebuild.
+them into a stopped library; they are indexed when you rebuild, and the drop message says
+so. Dropping a stopped folder again, or picking it again with **Add a folder**, also leaves
+it stopped. **Rebuild** starts indexing again and watches the folder for later changes,
+even if the folder or its drive was missing when Loft started.
 
 Settings also holds:
 

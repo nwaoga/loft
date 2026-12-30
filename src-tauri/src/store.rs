@@ -131,7 +131,10 @@ impl Store {
                  text    TEXT NOT NULL,
                  page    INTEGER
              );
-             CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_id);",
+             CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_id);
+             CREATE TABLE IF NOT EXISTS stale_embeddings(
+                 file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE
+             );",
         )
         .map_err(e)?;
 
@@ -206,6 +209,147 @@ impl Store {
         Ok(forgotten)
     }
 
+    /// When this index's vectors were made under an older `version`, mark the
+    /// files likely affected so the next scan embeds them again (see
+    /// `refresh`). Their chunks stay searchable until then, and folder
+    /// statuses are untouched, so stopped and idle folders wait for Rebuild.
+    /// Replacing or deleting a file clears its mark. Returns how many.
+    pub fn upgrade_embeddings(&mut self, version: u32) -> Result<usize, String> {
+        let built_with: u32 = self
+            .meta_get("embed_index_version")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        if built_with >= version {
+            return Ok(0);
+        }
+        let model = self.embedding_space()?.map(|(m, _)| m).unwrap_or_default();
+        /// The file being looked at.
+        #[derive(Default)]
+        struct Seen {
+            id: i64,
+            kind: String,
+            size: i64,
+            chunks: usize,
+            bytes: usize,
+            suspect: bool,
+            prev: String,
+            prev_page: Option<i64>,
+        }
+        let mut stale: Vec<i64> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT f.id, f.kind, f.size, c.text, c.page FROM files f JOIN chunks c ON c.file_id = f.id
+                      ORDER BY f.id, c.ordinal",
+                )
+                .map_err(e)?;
+            let mut rows = stmt.query([]).map_err(e)?;
+            let mut finish = |f: &Seen| {
+                if f.suspect || crate::refresh::may_have_lost_chunks(&f.kind, f.size, f.chunks, f.bytes) {
+                    stale.push(f.id);
+                }
+            };
+            let mut file = Seen::default();
+            while let Some(row) = rows.next().map_err(e)? {
+                let id: i64 = row.get(0).map_err(e)?;
+                if file.chunks == 0 || file.id != id {
+                    finish(&file);
+                    file = Seen { id, kind: row.get(1).map_err(e)?, size: row.get(2).map_err(e)?, ..Seen::default() };
+                }
+                let text = row.get_ref(3).map_err(e)?.as_str().map_err(e)?;
+                let page: Option<i64> = row.get(4).map_err(e)?;
+                if !file.suspect {
+                    // PDFs and pictures are refreshed from their stored text,
+                    // so a gap in them could not be filled.
+                    let reread = !matches!(file.kind.as_str(), "pdf" | "image");
+                    file.suspect = crate::refresh::suspect_chunk(text, &model)
+                        || (reread && file.chunks > 0 && page == file.prev_page && crate::refresh::gap_between(&file.prev, text));
+                    file.prev.clear();
+                    file.prev.push_str(text);
+                    file.prev_page = page;
+                }
+                file.chunks += 1;
+                file.bytes += text.len();
+            }
+            finish(&file);
+        }
+        let tx = self.conn.transaction().map_err(e)?;
+        for id in &stale {
+            tx.execute("INSERT OR IGNORE INTO stale_embeddings(file_id) VALUES (?1)", [id]).map_err(e)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('embed_index_version', ?1)",
+            [version.to_string()],
+        )
+        .map_err(e)?;
+        tx.commit().map_err(e)?;
+        Ok(stale.len())
+    }
+
+    /// True when `upgrade_embeddings` marked this file and it has not been
+    /// embedded again since.
+    pub fn has_stale_embeddings(&self, folder_id: i64, path: &str) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM files f JOIN stale_embeddings s ON s.file_id = f.id
+                  WHERE f.folder_id = ?1 AND f.path = ?2",
+                params![folder_id, path],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|o| o.is_some())
+            .map_err(e)
+    }
+
+    /// Make this index look as if an older version built it.
+    #[cfg(test)]
+    pub fn forget_embed_index_version(&self) {
+        self.conn.execute("DELETE FROM meta WHERE key = 'embed_index_version'", []).unwrap();
+    }
+
+    /// Keep this file's vectors as they are.
+    pub fn clear_stale_embeddings(&self, folder_id: i64, path: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM stale_embeddings WHERE file_id IN
+                   (SELECT id FROM files WHERE folder_id = ?1 AND path = ?2)",
+                params![folder_id, path],
+            )
+            .map(|_| ())
+            .map_err(e)
+    }
+
+    /// A file's stored chunks, in order, with their vectors.
+    pub fn stored_chunks(&self, folder_id: i64, path: &str) -> Result<Vec<(ChunkInput, Vec<f32>)>, String> {
+        if !self.has_vec_table()? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.id, c.text, c.page FROM chunks c JOIN files f ON f.id = c.file_id
+                  WHERE f.folder_id = ?1 AND f.path = ?2 ORDER BY c.ordinal",
+            )
+            .map_err(e)?;
+        let rows: Vec<(i64, ChunkInput)> = stmt
+            .query_map(params![folder_id, path], |r| {
+                Ok((r.get(0)?, ChunkInput { text: r.get(1)?, page: r.get::<_, Option<i64>>(2)?.map(|p| p as u32) }))
+            })
+            .map_err(e)?
+            .collect::<Result<_, _>>()
+            .map_err(e)?;
+        let mut vector = self.conn.prepare("SELECT embedding FROM vec_chunks WHERE chunk_id = ?1").map_err(e)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, chunk) in rows {
+            let bytes: Option<Vec<u8>> = vector.query_row([id], |r| r.get(0)).optional().map_err(e)?;
+            if let Some(bytes) = bytes {
+                out.push((chunk, bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()));
+            }
+        }
+        Ok(out)
+    }
+
     /// Forget every indexed file of one kind ("image", "pdf"…), so the next
     /// scan reads them again. Returns how many.
     pub fn forget_kind(&mut self, kind: &str) -> Result<usize, String> {
@@ -272,8 +416,9 @@ impl Store {
     }
 
     /// Make sure the vector table matches `model_id` / `dim`. If the index was
-    /// built with a different model, all indexed data is dropped (folders are
-    /// kept and marked idle) and `true` is returned so callers can re-index.
+    /// built with a different model, all indexed data is dropped and `true` is
+    /// returned so callers can re-index. Folders are kept and marked `pending`,
+    /// except `idle` and `stopped` ones, which keep their status.
     pub fn ensure_embedding_space(&mut self, model_id: &str, dim: usize) -> Result<bool, String> {
         if dim == 0 {
             return Err("embedding dimension must be > 0".into());
@@ -307,6 +452,8 @@ impl Store {
         tx.commit().map_err(e)?;
         self.meta_set("embed_model", model_id)?;
         self.meta_set("embed_dim", &dim.to_string())?;
+        // Everything from here on is embedded the current way.
+        self.meta_set("embed_index_version", &crate::refresh::EMBED_INDEX_VERSION.to_string())?;
         Ok(had_data)
     }
 
@@ -689,6 +836,77 @@ fn delete_file_tx(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_dense_files_of_an_older_index_are_marked_for_refresh() {
+        use crate::refresh::{tests::{prose, table}, EMBED_INDEX_VERSION};
+        let path = temp_db("refresh");
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.upgrade_embeddings(EMBED_INDEX_VERSION).unwrap(), 0, "a fresh index");
+        let current = Some(EMBED_INDEX_VERSION.to_string());
+        assert_eq!(store.meta_get("embed_index_version").unwrap(), current);
+        store.ensure_embedding_space("nomic-embed-text-v1.5", 2).unwrap();
+        let ready = store.add_folder("/docs").unwrap();
+        let stopped = store.add_folder("/stopped").unwrap();
+        let idle = store.add_folder("/idle").unwrap();
+        store.set_folder_status(ready, "ready").unwrap();
+        store.set_folder_status(stopped, "stopped").unwrap();
+        store.set_folder_status(idle, "idle").unwrap();
+        let put = |store: &mut Store, folder, file: &str, kind: &str, text: String, size: i64| {
+            let record = FileRecord { hash: "h".into(), mtime: 1, size };
+            store.replace_file(folder, file, &record, kind, &[ChunkInput { text, page: Some(3) }], &[vec![0.25, -0.5]]).unwrap();
+        };
+        put(&mut store, ready, "/docs/notes.txt", "text", prose(), prose().len() as i64);
+        put(&mut store, ready, "/docs/sales.csv", "text", table(), table().len() as i64);
+        put(&mut store, ready, "/docs/chart.png", "image", prose(), 5000);
+        put(&mut store, ready, "/docs/gappy.log", "text", prose(), 20_000);
+        put(&mut store, stopped, "/stopped/book.xlsx", "sheet", table(), 9000);
+        assert_eq!(store.upgrade_embeddings(EMBED_INDEX_VERSION).unwrap(), 0, "built by this version");
+
+        // Two prose chunks that do not overlap: one between them is missing.
+        let halves = [ChunkInput { text: prose(), page: None }, ChunkInput { text: format!("Afterwards {}", prose()), page: None }];
+        let record = FileRecord { hash: "h".into(), mtime: 1, size: 4000 };
+        store.replace_file(ready, "/docs/minutes.docx", &record, "docx", &halves, &[vec![1.0, 0.0], vec![1.0, 0.0]]).unwrap();
+
+        store.forget_embed_index_version();
+        assert_eq!(store.upgrade_embeddings(EMBED_INDEX_VERSION).unwrap(), 4);
+        assert_eq!(store.meta_get("embed_index_version").unwrap(), current);
+        assert_eq!(store.upgrade_embeddings(EMBED_INDEX_VERSION).unwrap(), 0, "only once");
+        let stale = |store: &Store, folder, file: &str| store.has_stale_embeddings(folder, file).unwrap();
+        assert!(!stale(&store, ready, "/docs/notes.txt"));
+        assert!(!stale(&store, ready, "/docs/chart.png"));
+        assert!(stale(&store, ready, "/docs/sales.csv"));
+        assert!(stale(&store, ready, "/docs/gappy.log"));
+        assert!(stale(&store, stopped, "/stopped/book.xlsx"));
+
+        // Nothing was removed or restarted, and citations still match.
+        assert!(stale(&store, ready, "/docs/minutes.docx"));
+        store.delete_file(ready, "/docs/minutes.docx").unwrap();
+        assert_eq!(store.chunk_count().unwrap(), 5);
+        assert_eq!(store.file_hash("/docs/sales.csv").unwrap().as_deref(), Some("h"));
+        assert_eq!(store.folder(stopped).unwrap().unwrap().status, "stopped");
+        assert_eq!(store.folder(idle).unwrap().unwrap().status, "idle");
+        let stored = store.stored_chunks(ready, "/docs/sales.csv").unwrap();
+        assert_eq!((stored.len(), stored[0].0.page, stored[0].1.clone()), (1, Some(3), vec![0.25, -0.5]));
+
+        // Replacing a file, or rebuilding its folder, clears the mark.
+        put(&mut store, ready, "/docs/sales.csv", "text", table(), 1000);
+        assert!(!stale(&store, ready, "/docs/sales.csv"));
+        store.clear_stale_embeddings(ready, "/docs/gappy.log").unwrap();
+        assert!(!stale(&store, ready, "/docs/gappy.log"));
+        store.delete_folder_index(stopped).unwrap();
+        let left: i64 = store.conn.query_row("SELECT COUNT(*) FROM stale_embeddings", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+
+        // A full rebuild for another model counts as current.
+        store.meta_set("embed_index_version", "1").unwrap();
+        assert!(store.ensure_embedding_space("other-model", 2).unwrap());
+        put(&mut store, ready, "/docs/sales.csv", "text", table(), 1000);
+        assert_eq!(store.upgrade_embeddings(EMBED_INDEX_VERSION).unwrap(), 0);
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn better_parsers_get_another_go_at_empty_files() {

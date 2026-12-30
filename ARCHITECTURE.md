@@ -92,7 +92,8 @@ mock data, which is how the UI is developed and previewed without building the b
 | `chunk.rs` | Splits sections into overlapping chunks on paragraph boundaries. |
 | `embed.rs` | Client for the embedding server. |
 | `indexer.rs` | Brings one folder's index up to date. Free of Tauri types, so it is tested directly. |
-| `jobs.rs` | Index queue, file watchers with debouncing, folder commands, progress events, and `add_documents` (files dropped on the window: copy into the library, add dropped folders in place). |
+| `refresh.rs` | Picks the files of an older index whose dense text should be embedded again. |
+| `jobs.rs` | Index queue, file watchers with debouncing, watching for missing folders to return, folder commands, progress events, and `add_documents` (files dropped on the window: copy into the library, add dropped folders in place). |
 | `store.rs` | The SQLite database: folders, files, chunks, vectors, search. |
 | `rag.rs` | Retrieval, prompts, chat options, follow-up rewriting, answer streaming, usage stats. |
 | `history.rs` | Chat history: conversations, messages and each answer's sources, in their own database. Storage only: it builds no prompt. |
@@ -122,21 +123,31 @@ start) live in `selection.json`. Settings that only affect the UI live in local 
 ### The index
 
 ```
-meta(key, value)                      embedding model + dimension, parser version
-folders(id, path, added_at, status)
+meta(key, value)                      embedding model + dimension, parser and embedding versions
+folders(id, path, added_at, status)   status: pending, indexing, ready, error, idle, stopped
 files(id, folder_id, path, hash, mtime, size, kind, indexed_at)
 chunks(id, file_id, ordinal, text, page)
+stale_embeddings(file_id)             files waiting for their vectors to be refreshed
 vec_chunks(chunk_id, embedding)       sqlite-vec virtual table, cosine distance
 fts_chunks(text)                      FTS5 index over chunks.text (no copy of the text),
                                       kept in step by triggers on chunks
 ```
 
-- A file is re-read only when it changed: modified time and size are compared first, then a
-  blake3 hash of the content.
+- A file is re-read only when it changed (or is listed in `stale_embeddings`): modified time
+  and size are compared first, then a blake3 hash of the content.
 - The vectors belong to one embedding model. Selecting another one drops them and re-indexes
-  every folder, because vectors from different models cannot be compared.
+  every folder, because vectors from different models cannot be compared. Folders that are
+  `idle` or `stopped` lose their vectors too but keep their status and are not re-indexed.
 - `parser_version` lets a later release re-read files that yielded no text under older
   parsers (this is how scanned PDFs were picked up when OCR arrived).
+- `embed_index_version` does the same for vectors. Indexes built when the embedding server
+  took only 512 tokens per input are scanned once at start-up (`Store::upgrade_embeddings`).
+  Files likely to hold chunks that were cut short or dropped are listed in
+  `stale_embeddings`, judged by an estimate of their token counts and by gaps between
+  chunks. The next run re-embeds only the chunks that the server's `/tokenize` puts over
+  512 tokens, or that are missing. PDFs and pictures are refreshed from their stored text.
+  The old chunks stay searchable until they are replaced. A new or reset index starts at
+  the current version.
 
 ## Main flows
 
@@ -147,12 +158,14 @@ fts_chunks(text)                      FTS5 index over chunks.text (no copy of th
    briefly, with `--list-devices`).
 3. Reconcile: start the embedding server, then the chat server, on whatever the saved choice
    for the current power source resolves to.
-4. When the embedding server is ready, start a watcher on every folder and queue each for an
-   incremental index run.
+4. When the embedding server is ready, start a watcher on every folder whose path exists and
+   queue each folder, except `idle` and `stopped` ones, for an incremental index run.
 5. From then on: watch the power source, and check the two servers every 3 seconds. A server
    that has exited is restarted through the same reconcile step (at most 3 times in 5
    minutes). When the embedding server comes back with the same model, folders whose run it
-   cut short (`error`, `pending`, `indexing`) are queued again.
+   cut short (`error`, `pending`, `indexing`) are queued again. Every 5 seconds Loft also
+   looks for folder paths that were missing and are back; those folders get a new watcher
+   and an index run, unless they are `idle` or `stopped`.
 
 ### Indexing a folder
 
@@ -167,22 +180,31 @@ walk ─► parse ─► chunk ─► embed ─► store
   chunk keeps its page, slide or sheet number.
 - **Embed**: 16 chunks per request; the file name is prepended to give the vector context.
   The embedding server runs with a 2,048-token batch (`--ubatch-size`; llama-server's
-  default of 512 is too small for dense text such as CSV). A chunk it refuses is halved
+  default of 512 is too small for dense text such as CSV; OpenVINO keeps the default). A
+  chunk it refuses is halved
   until the pieces fit; if that fails, its first 600 bytes are tried, then it is dropped.
   At most 2,000 chunks per file (`MAX_CHUNKS_PER_FILE`, about 3 MB of text): a data export
   can be far larger (a 6 MB spreadsheet of orders made 40,000 chunks and kept a run on one
   file for many minutes), so only its first part is indexed, the log says so, and the folder
   shows "N very large files were only partly indexed". Progress is reported batch by batch
-  within a file (`chunksDone` / `chunksTotal`), and a cancel is honoured between batches; a
-  file stopped part-way is not stored.
+  within a file (`chunksDone` / `chunksTotal`), and a cancel is honoured between batches;
+  nothing new is stored for a file stopped part-way.
 - **Store**: a file's chunks and vectors are replaced in one transaction.
 
 One index run happens at a time across all folders. Requests made while a run is in flight
 are merged into one follow-up run. File changes are debounced (1.5 seconds of quiet, 10
 seconds at most) before they queue a run.
 
+**Stopped and cleared folders.** `cancel_index` (Stop indexing) stores the status `stopped`,
+and `delete_index` stores `idle`. Neither is indexed automatically: file changes, start-up,
+a returning or changed embedding model, a picture-description change and a returning path
+all leave them alone. `reindex_folder` (Rebuild) starts them again, and starts a watcher if
+the folder has none or waits for its path if that is missing. Adding the same folder again
+indexes an `idle` one but leaves a `stopped` one stopped.
+
 With a picture model selected, each picture is also described: the model is started the first
-time a run needs it and stopped when the run ends.
+time a run needs it and stopped when the run ends. Changing that setting forgets the indexed
+pictures so they are read again, except in `idle` and `stopped` folders.
 
 ### Adding files by drag-and-drop
 
@@ -196,9 +218,12 @@ picker. There is no separate ingest path: the drop feeds the same pipeline above
   different content gets a " (2)" suffix. A type no parser handles is still copied but not
   indexed, and the result says so.
 - A dropped **folder** is registered in place as its own watched folder, not copied — its tree
-  can be large and already lives somewhere.
+  can be large and already lives somewhere. A folder that is already in Loft and `stopped`
+  stays stopped and is reported in `foldersStopped`.
 - After a drop the library is queued for an incremental run, so new files are searchable at
-  once (the watcher would also catch them; this is just immediate). The chat window is the
+  once (the watcher would also catch them; this is just immediate). A `stopped` library
+  keeps the copies without being queued, and `libraryStopped` in the result lets the UI say
+  that they wait for Rebuild. The chat window is the
   drop surface: `src/App.svelte` listens for the webview drag-drop event, shows the overlay,
   and reports the outcome in the Ask view (`src/lib/state.svelte.ts` holds the shared state).
 
@@ -312,7 +337,8 @@ conversation that was opened from the history goes on being saved either way.
 ## The UI contract
 
 **Commands** (UI → core): `get_runtime_status`, `list_models`, `select_model`,
-`set_picture_model`, `download_model`, `cancel_download`, `list_folders`, `add_folder`, `reindex_folder`,
+`set_picture_model`, `download_model`, `cancel_download`, `list_folders`, `add_folder`, `add_documents`,
+`sample_docs_available`, `add_sample_docs`, `reindex_folder`, `cancel_index`,
 `delete_index`, `remove_folder`, `ask`, `cancel_ask`, `list_conversations`,
 `get_conversation`, `rename_conversation`, `delete_conversation`, `import_conversation`,
 `open_source`, `set_expanded`,
@@ -525,18 +551,29 @@ names the script to run. The user's own folders and settings are not read or cha
 
 ## Known limits
 
-- Built and tested on Windows only. The macOS and Linux paths exist but have never been run.
+- Developed and mostly tested on Windows. macOS has been built and run once, on a GitHub
+  `macos-15` Apple Silicon runner, and the owner has summoned Loft with Cmd+Shift+Space on
+  a real Retina Mac; the tray menu, dragging the floating window, power switching and the
+  full UI tests remain unverified there. Linux x64 has been built and run once, under Xvfb;
+  Wayland, a machine with a GPU, arm64 and installing the packages with a package manager
+  remain open. Details are in [HANDOVER.md](HANDOVER.md) and
+  [docs/known-gaps.md](docs/known-gaps.md).
 - An NPU has been tried on one machine with one model (see HANDOVER.md); CUDA on one
   laptop. Other NPUs, drivers and models are unknown.
 - The relevance floor is per embedding model, because each model scores on its own scale
   (best match per question on the sample folder: Nomic 0.47 to 0.58 for unrelated questions
   and 0.57 to 0.84 for answerable ones; EmbeddingGemma 0.00 to 0.19 and 0.25 to 0.75; BGE-M3
-  0.24 to 0.41 and 0.45 to 0.71). Floors in `catalog.json`: 0.45 / 0.20 / 0.42.
+  0.24 to 0.44 and 0.46 to 0.76). Floors in `catalog.json`: 0.45 / 0.20 / 0.42. BGE-M3's
+  ranges are from a re-check through the GGUF/`llama-server` path, which kept its floor
+  (19 of 20 unrelated questions scored below it). BGE-M3 was not run inside the app.
 - Energy use has not been measured: that needs the performance test to be run on battery.
 - The engine choices are global, not per model.
 - Code is indexed as plain text: chunks ignore function boundaries.
-- Keyword search has been checked with unit tests only, not measured on real folders: the
-  "1 chunk in 100" rule and the 3-hit limit are first guesses.
+- Keyword search has been run with real models on the sample folder and on a made-up folder
+  of 80 text files. In the app, a question naming an account number cited the right file
+  although its similarity was below the floor, and off-topic questions were still declined.
+  It has not been measured on a real folder: the "1 chunk in 100" rule and the 3-hit limit
+  are first guesses.
 - An answer sees at most 6 excerpts, so "summarise everything" covers only what matched.
 - The conversation on screen is held by the UI and sent with each question; the core keeps
   no chat state between questions, only the saved history.

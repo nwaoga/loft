@@ -2,7 +2,8 @@
 //!
 //! Walks a folder, and for every supported file that is new or changed:
 //! parse -> chunk -> embed -> store. Unchanged files are skipped (mtime+size
-//! fast path, then a blake3 content hash), and files that disappeared are
+//! fast path, then a blake3 content hash) unless marked for a refresh of their
+//! vectors (see `refresh`), and files that disappeared are
 //! removed from the index. Free of Tauri types so it can be tested directly;
 //! `jobs.rs` wraps it with queuing, watching and UI events.
 
@@ -99,7 +100,7 @@ enum FileError {
     Unreadable(String),
     /// The whole job cannot continue (store or embedding server is down).
     Fatal(String),
-    /// The run was stopped in the middle of this file; nothing of it is stored.
+    /// The run was stopped in the middle of this file; nothing new of it is stored.
     Cancelled,
 }
 
@@ -125,6 +126,9 @@ enum PrepareError {
 
 enum Prepared {
     Unchanged,
+    /// Unchanged, but marked for its vectors to be made again. `chunks` is
+    /// `None` when the stored text is to be used as it is.
+    Refresh { hash: String, chunks: Option<Vec<ChunkInput>> },
     Ready {
         hash: String,
         chunks: Vec<ChunkInput>,
@@ -258,18 +262,35 @@ pub fn walk(root: &Path) -> Scan {
 }
 
 /// Read, hash, and (if changed) parse + chunk a file. Blocking. With
-/// `keep_picture`, a picture's bytes are handed back for describing.
-fn prepare(path: &Path, kind: Kind, known_hash: Option<String>, keep_picture: bool) -> Result<Prepared, PrepareError> {
+/// `keep_picture`, a picture's bytes are handed back for describing. With
+/// `refresh`, an unchanged file is parsed again so that chunks dropped
+/// earlier come back, except PDFs and pictures: their stored text is used,
+/// which spares OCR and describing the picture again.
+fn prepare(
+    path: &Path,
+    kind: Kind,
+    known_hash: Option<String>,
+    keep_picture: bool,
+    refresh: bool,
+) -> Result<Prepared, PrepareError> {
     let bytes = std::fs::read(path).map_err(|e| PrepareError::Read(format!("read failed: {e}")))?;
     let hash = blake3::hash(&bytes).to_hex().to_string();
-    if known_hash.as_deref() == Some(hash.as_str()) {
+    let same = known_hash.as_deref() == Some(hash.as_str());
+    if same && !refresh {
         return Ok(Prepared::Unchanged);
+    }
+    if same && matches!(kind, Kind::Pdf | Kind::Image) {
+        return Ok(Prepared::Refresh { hash, chunks: None });
     }
     let sections = match parse::parse(kind, &bytes) {
         Ok(sections) => sections,
+        Err(_) if same => return Ok(Prepared::Refresh { hash, chunks: None }),
         Err(reason) => return Err(PrepareError::Parse { hash, reason }),
     };
     let chunks = chunk_sections(&sections, CHUNK_MAX, CHUNK_OVERLAP);
+    if same {
+        return Ok(Prepared::Refresh { hash, chunks: Some(chunks) });
+    }
     let picture = (keep_picture && kind == Kind::Image).then(|| {
         let text = sections.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
         (bytes, text)
@@ -277,7 +298,7 @@ fn prepare(path: &Path, kind: Kind, known_hash: Option<String>, keep_picture: bo
     Ok(Prepared::Ready { hash, chunks, picture })
 }
 
-fn embed_input(embed: &EmbedTarget, file_name: &str, text: &str) -> String {
+pub(crate) fn embed_input(embed: &EmbedTarget, file_name: &str, text: &str) -> String {
     // The file name gives the vector a little context ("budget.xlsx").
     format!("{}{}\n{}", embed.doc_prefix, file_name, text)
 }
@@ -401,6 +422,26 @@ async fn embed_chunks(
     if chunks.is_empty() {
         return Ok((chunks, Vec::new()));
     }
+    let (kept, vectors) = embed_batches(embed, file_name, &chunks, cancel, on_chunks, &mut Vec::new()).await?;
+    if kept.is_empty() {
+        return Err(FileError::Skip("no chunk could be embedded".into()));
+    }
+    Ok((kept, vectors))
+}
+
+/// The work of `embed_chunks`. For each chunk returned, `sources` gets the
+/// index in `chunks` it came from.
+async fn embed_batches(
+    embed: &EmbedTarget,
+    file_name: &str,
+    chunks: &[ChunkInput],
+    cancel: &AtomicBool,
+    on_chunks: &mut (dyn FnMut(usize, usize) + Send),
+    sources: &mut Vec<usize>,
+) -> Result<(Vec<ChunkInput>, Vec<Vec<f32>>), FileError> {
+    if chunks.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let mut kept = Vec::with_capacity(chunks.len());
     let mut vectors = Vec::with_capacity(chunks.len());
     on_chunks(0, chunks.len());
@@ -419,10 +460,12 @@ async fn embed_chunks(
             Some(batch_vectors) => {
                 kept.extend(batch.iter().cloned());
                 vectors.extend(batch_vectors);
+                sources.extend(i * EMBED_BATCH..i * EMBED_BATCH + batch.len());
             }
             // Something in the batch was refused: find out which chunk.
             None => {
-                for chunk in batch {
+                for (j, chunk) in batch.iter().enumerate() {
+                    let source = i * EMBED_BATCH + j;
                     let whole = [embed_input(embed, file_name, &chunk.text)];
                     let mut result = embed_or_stop(embed.port, &whole).await?;
                     if result.is_none() {
@@ -430,6 +473,7 @@ async fn embed_chunks(
                             for (text, vector) in pieces {
                                 kept.push(ChunkInput { text, page: chunk.page });
                                 vectors.push(vector);
+                                sources.push(source);
                             }
                             continue;
                         }
@@ -439,16 +483,71 @@ async fn embed_chunks(
                     if let Some(vector) = result.and_then(|mut v| v.pop()) {
                         kept.push(chunk.clone());
                         vectors.push(vector);
+                        sources.push(source);
                     }
                 }
             }
         }
     }
     on_chunks(chunks.len(), chunks.len());
-    if kept.is_empty() {
-        return Err(FileError::Skip("no chunk could be embedded".into()));
-    }
     Ok((kept, vectors))
+}
+
+/// Embed again those chunks of an unchanged file whose stored vectors fell
+/// short (see `refresh`). `Ok(None)` when there is nothing to replace. No
+/// stored text is lost: if the file now parses differently its stored chunks
+/// are used, and a chunk the server refuses keeps its old vector.
+async fn refresh_chunks(
+    embed: &EmbedTarget,
+    file_name: &str,
+    parsed: Option<Vec<ChunkInput>>,
+    stored: Vec<(ChunkInput, Vec<f32>)>,
+    cancel: &AtomicBool,
+    on_chunks: &mut (dyn FnMut(usize, usize) + Send),
+) -> Result<Option<(Vec<ChunkInput>, Vec<Vec<f32>>, bool)>, FileError> {
+    let old: std::collections::HashMap<&str, &Vec<f32>> = stored.iter().map(|(c, v)| (c.text.as_str(), v)).collect();
+    let (chunks, partial) = parsed
+        .and_then(|mut chunks| {
+            let partial = cap_chunks(&mut chunks, MAX_CHUNKS_PER_FILE);
+            let texts: HashSet<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
+            let complete = !chunks.is_empty() && old.keys().all(|t| texts.contains(t));
+            complete.then_some((chunks, partial))
+        })
+        .unwrap_or_else(|| (stored.iter().map(|(c, _)| c.clone()).collect(), false));
+    let keep = crate::refresh::reusable_vectors(embed, file_name, &chunks, &stored, cancel)
+        .await
+        .ok_or(FileError::Cancelled)?;
+    let todo: Vec<ChunkInput> = chunks.iter().zip(&keep).filter(|(_, k)| k.is_none()).map(|(c, _)| c.clone()).collect();
+    let mut sources = Vec::new();
+    let (fresh, fresh_vectors) = embed_batches(embed, file_name, &todo, cancel, on_chunks, &mut sources).await?;
+    if fresh.is_empty() {
+        return Ok(None);
+    }
+    let mut made: Vec<Vec<(ChunkInput, Vec<f32>)>> = vec![Vec::new(); todo.len()];
+    for (source, pair) in sources.into_iter().zip(fresh.into_iter().zip(fresh_vectors)) {
+        made[source].push(pair);
+    }
+    let mut made = made.into_iter();
+    let (mut out, mut vectors) = (Vec::with_capacity(chunks.len()), Vec::with_capacity(chunks.len()));
+    for (chunk, kept) in chunks.into_iter().zip(keep) {
+        if let Some(vector) = kept {
+            out.push(chunk);
+            vectors.push(vector);
+            continue;
+        }
+        let pieces = made.next().unwrap_or_default();
+        if pieces.is_empty() {
+            if let Some(vector) = old.get(chunk.text.as_str()) {
+                vectors.push((*vector).clone());
+                out.push(chunk);
+            }
+        }
+        for (piece, vector) in pieces {
+            out.push(piece);
+            vectors.push(vector);
+        }
+    }
+    Ok(Some((out, vectors, partial)))
 }
 
 async fn index_one(
@@ -472,13 +571,14 @@ async fn index_one(
         .unwrap_or(0);
     let size = meta.len() as i64;
 
-    let record = store
-        .lock()
-        .unwrap()
-        .file_record(folder_id, path_key)
-        .map_err(FileError::Fatal)?;
+    let (record, stale) = {
+        let store = store.lock().unwrap();
+        let record = store.file_record(folder_id, path_key).map_err(FileError::Fatal)?;
+        let stale = record.is_some() && store.has_stale_embeddings(folder_id, path_key).map_err(FileError::Fatal)?;
+        (record, stale)
+    };
     if let Some(r) = &record {
-        if r.mtime == mtime && r.size == size {
+        if !stale && r.mtime == mtime && r.size == size {
             return Ok(Outcome::Unchanged); // fast path: not touched
         }
     }
@@ -486,7 +586,7 @@ async fn index_one(
     let known_hash = record.map(|r| r.hash);
     let owned = path.to_path_buf();
     let keep_picture = vision.is_some();
-    let prepared = tokio::task::spawn_blocking(move || prepare(&owned, kind, known_hash, keep_picture))
+    let prepared = tokio::task::spawn_blocking(move || prepare(&owned, kind, known_hash, keep_picture, stale))
         .await
         .map_err(|e| FileError::Skip(format!("parser task failed: {e}")))?;
     let prepared = match prepared {
@@ -514,6 +614,24 @@ async fn index_one(
                 .touch_file(folder_id, path_key, mtime, size)
                 .map_err(FileError::Fatal)?;
             Ok(Outcome::Unchanged)
+        }
+        Prepared::Refresh { hash, chunks } => {
+            // The old chunks stay in the index until `replace_file` swaps
+            // them, which also clears the mark. A failure or a cancel leaves
+            // both for the next run.
+            let stored = store.lock().unwrap().stored_chunks(folder_id, path_key).map_err(FileError::Fatal)?;
+            let refreshed = refresh_chunks(embed, file_name, chunks, stored, cancel, on_chunks).await?;
+            let mut store = store.lock().unwrap();
+            let Some((chunks, vectors, partial)) = refreshed else {
+                store.touch_file(folder_id, path_key, mtime, size).map_err(FileError::Fatal)?;
+                store.clear_stale_embeddings(folder_id, path_key).map_err(FileError::Fatal)?;
+                return Ok(Outcome::Unchanged);
+            };
+            let record = FileRecord { hash, mtime, size };
+            store
+                .replace_file(folder_id, path_key, &record, kind.as_str(), &chunks, &vectors)
+                .map_err(FileError::Fatal)?;
+            Ok(Outcome::Indexed(chunks.len() as u32, partial))
         }
         Prepared::Ready { hash, mut chunks, picture } => {
             // A picture is indexed under what the picture model says it shows,
@@ -1010,6 +1128,162 @@ mod tests {
         assert_eq!(*sent.lock().unwrap(), expected, "each vector is of the text stored with it");
     }
 
+    /// Store `path` as an older version might have: with `chunks` (or the
+    /// file's own) and the vector `old`. Returns the path's key.
+    fn store_as_old(store: &Arc<Mutex<Store>>, folder: i64, path: &Path, chunks: Option<Vec<ChunkInput>>, old: &[f32]) -> String {
+        let meta = std::fs::metadata(path).unwrap();
+        let mtime = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let kind = parse::kind_for(path).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let chunks = chunks.unwrap_or_else(|| chunk_sections(&parse::parse(kind, &bytes).unwrap(), CHUNK_MAX, CHUNK_OVERLAP));
+        let record = FileRecord { hash: blake3::hash(&bytes).to_hex().to_string(), mtime, size: meta.len() as i64 };
+        let key = path_str(path);
+        store.lock().unwrap().replace_file(folder, &key, &record, kind.as_str(), &chunks, &vec![old.to_vec(); chunks.len()]).unwrap();
+        key
+    }
+
+    fn mark_stale(store: &Arc<Mutex<Store>>) -> usize {
+        let mut store = store.lock().unwrap();
+        store.forget_embed_index_version();
+        store.upgrade_embeddings(crate::refresh::EMBED_INDEX_VERSION).unwrap()
+    }
+
+    fn prose_lines(n: usize) -> String {
+        let words = ["harbour", "meadow", "orchard", "lantern", "cottage", "valley", "willow", "garden"];
+        (0..n)
+            .map(|i| format!("We walked past the {} and the {} before the {} came into view.\n", words[i % 8], words[(i / 8) % 8], words[(i / 64) % 8]))
+            .collect()
+    }
+
+    /// Only the chunks that were too long, or dropped, are embedded again.
+    /// The old ones stay searchable meanwhile and survive a cancel.
+    #[tokio::test]
+    async fn stale_files_are_refreshed_in_place() {
+        let dir = temp_dir("refresh");
+        let text = format!("{}\n{}\n{}", prose_lines(80), dense_csv(400), prose_lines(80).replace("walked", "cycled"));
+        std::fs::write(dir.join("mixed.txt"), &text).unwrap();
+        std::fs::write(dir.join("walk.txt"), prose_lines(100)).unwrap();
+        std::fs::write(dir.join("sound.csv"), dense_csv(100)).unwrap();
+        let (store, db) = fresh_store("refresh");
+        let folder = store.lock().unwrap().add_folder(&path_str(&dir)).unwrap();
+        let (old, new) = (vec![1.0, 0.0, 0.0, 0.0], vec![0.1, 0.2, 0.3, 0.4]);
+
+        let all = chunk_sections(&parse::parse(Kind::Text, text.as_bytes()).unwrap(), CHUNK_MAX, CHUNK_OVERLAP);
+        let dense = |t: &str| t.matches(',').count() > 100;
+        let dropped = all.iter().position(|c| dense(&c.text)).unwrap() + 1;
+        let mut before = all.clone();
+        before.remove(dropped);
+        let mixed = store_as_old(&store, folder, &dir.join("mixed.txt"), Some(before.clone()), &old);
+        store_as_old(&store, folder, &dir.join("walk.txt"), None, &old);
+        store_as_old(&store, folder, &dir.join("sound.csv"), None, &old);
+        assert_eq!(mark_stale(&store), 2, "ordinary prose is left alone");
+
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen_meanwhile = Arc::new(Mutex::new(0u32));
+        let (log, seen, watched) = (sent.clone(), seen_meanwhile.clone(), store.clone());
+        let port = fake_server(Arc::new(move |path, body| {
+            if path == "/health" {
+                return Some((200, "{}".into()));
+            }
+            let request: serde_json::Value = serde_json::from_str(body).unwrap();
+            if path == "/tokenize" {
+                let content = request["content"].as_str().unwrap();
+                let n = if dense(content) && content.contains("mixed.txt") { 900 } else { 300 };
+                return Some((200, serde_json::json!({ "tokens": vec![1; n] }).to_string()));
+            }
+            *seen.lock().unwrap() = watched.lock().unwrap().chunk_count().unwrap();
+            log.lock().unwrap().extend(request["input"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()));
+            Some((200, vectors_for(body)))
+        }));
+        let total = store.lock().unwrap().chunk_count().unwrap();
+
+        // Cancelled: the old chunks and the mark remain.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let embed = EmbedTarget { port, doc_prefix: String::new() };
+        let summary = index_folder(store.clone(), folder, dir.clone(), embed, cancel, move |p| {
+            if p.chunks_total > 0 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(summary.cancelled);
+        assert!(store.lock().unwrap().has_stale_embeddings(folder, &mixed).unwrap());
+        assert_eq!(store.lock().unwrap().stored_chunks(folder, &mixed).unwrap().len(), before.len());
+
+        let summary = run(&store, folder, &dir, port).await.unwrap();
+        assert_eq!((summary.indexed, summary.unchanged, summary.failed), (1, 2, 0));
+        assert_eq!(*seen_meanwhile.lock().unwrap(), total, "searchable while being replaced");
+        let after = store.lock().unwrap().stored_chunks(folder, &mixed).unwrap();
+        assert_eq!(after.len(), all.len(), "the dropped chunk is back");
+        for ((chunk, vector), expected) in after.iter().zip(&all) {
+            assert_eq!(chunk.text, expected.text);
+            assert_eq!(vector, if dense(&chunk.text) { &new } else { &old });
+        }
+        assert_eq!(sent.lock().unwrap().len(), all.iter().filter(|c| dense(&c.text)).count());
+        assert!(!store.lock().unwrap().has_stale_embeddings(folder, &mixed).unwrap());
+        assert!(!store.lock().unwrap().has_stale_embeddings(folder, &path_str(&dir.join("sound.csv"))).unwrap());
+
+        let summary = run(&store, folder, &dir, port).await.unwrap();
+        assert_eq!((summary.indexed, summary.unchanged), (0, 3), "done once");
+
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without a token count every long chunk is embedded again. PDFs and
+    /// pictures are refreshed from their stored text, and nothing is lost
+    /// when a file no longer parses or a chunk is refused.
+    #[tokio::test]
+    async fn a_refresh_never_loses_stored_text() {
+        let dir = temp_dir("refresh-safe");
+        let (store, db) = fresh_store("refresh-safe");
+        let folder = store.lock().unwrap().add_folder(&path_str(&dir)).unwrap();
+        let old = vec![1.0, 0.0, 0.0, 0.0];
+        let chunk = |text: &str| ChunkInput { text: text.trim().to_string(), page: Some(1) };
+        let csv = dense_csv(90);
+        let mut keys = Vec::new();
+        for name in ["scan.pdf", "photo.png", "broken.docx"] {
+            std::fs::write(dir.join(name), b"not parsed for a refresh").unwrap();
+            keys.push(store_as_old(&store, folder, &dir.join(name), Some(vec![chunk(&csv)]), &old));
+        }
+        let refused = format!("POISON\n{csv}");
+        std::fs::write(dir.join("refused.txt"), &refused).unwrap();
+        let refused_key = store_as_old(&store, folder, &dir.join("refused.txt"), None, &old);
+        assert_eq!(mark_stale(&store), 4);
+
+        let port = fake_server(Arc::new(|path, body| {
+            if path == "/health" {
+                return Some((200, "{}".into()));
+            }
+            if path == "/tokenize" {
+                return Some((404, "{}".into()));
+            }
+            if body.contains("POISON") {
+                return Some((500, r#"{"error":{"message":"input is too large to process"}}"#.into()));
+            }
+            Some((200, vectors_for(body)))
+        }));
+        let summary = run(&store, folder, &dir, port).await.unwrap();
+        assert_eq!((summary.indexed, summary.unchanged, summary.failed), (3, 1, 0));
+        let store_now = store.lock().unwrap();
+        for key in &keys {
+            let after = store_now.stored_chunks(folder, key).unwrap();
+            assert_eq!((after.len(), after[0].0.text.as_str(), after[0].0.page), (1, csv.trim(), Some(1)));
+            assert_eq!(after[0].1, vec![0.1, 0.2, 0.3, 0.4]);
+        }
+        let after = store_now.stored_chunks(folder, &refused_key).unwrap();
+        assert_eq!((after[0].0.text.as_str(), &after[0].1), (refused.trim(), &old));
+        assert!(!store_now.has_stale_embeddings(folder, &refused_key).unwrap());
+
+        drop(store_now);
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Dense text against the real embedding servers: a whole chunk fits in
     /// the batch they are started with, and with llama-server's default
     /// 512-token batch the same text is split and kept.
@@ -1054,11 +1328,42 @@ mod tests {
             assert!(refused.is_empty(), "{refused:?}");
             assert_eq!((summary.indexed, summary.failed, summary.chunks), (1, 0, expected));
 
+            // An older index's vectors for the same file are replaced.
+            let file = dir.join("readings.csv");
+            let mut placeholder = vec![0.0f32; dim];
+            placeholder[0] = 1.0;
+            let key = store_as_old(&store, folder, &file, None, &placeholder);
+            assert_eq!(mark_stale(&store), 1);
+            let summary = index(port).await.unwrap();
+            assert_eq!((summary.indexed, summary.failed, summary.chunks), (1, 0, expected));
+            let refreshed = store.lock().unwrap().stored_chunks(folder, &key).unwrap();
+            assert!(refreshed.iter().filter(|(c, _)| c.text.len() > 1200).all(|(_, v)| *v != placeholder));
+
             // The same model with the default batch size.
             let resolved = rt.resolved_of(ServerKind::Embed).unwrap();
             rt.stop(ServerKind::Embed);
             let small = rt.start(&model, id, ctx, &resolved, &["--embeddings"]).expect("spawn embed server");
             assert!(wait_healthy(small.port, Duration::from_secs(60)).await);
+
+            // The token count a refresh relies on agrees with that limit.
+            let client = reqwest::Client::new();
+            let words = "one two three four five six seven ".repeat(200);
+            let mut input = String::new();
+            let mut count = 0;
+            for word in words.split_inclusive(' ') {
+                input.push_str(word);
+                if input.len() > 1200 {
+                    count = crate::embed::count_tokens(&client, small.port, &input).await.expect("token count");
+                    if count >= crate::refresh::OLD_MAX_TOKENS {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(count, crate::refresh::OLD_MAX_TOKENS);
+            assert!(crate::embed::try_embed(small.port, &[input.clone()]).await.is_ok());
+            input.push_str("eight nine");
+            assert!(matches!(crate::embed::try_embed(small.port, &[input]).await, Err(EmbedError::Rejected(_))));
+
             store.lock().unwrap().delete_folder_index(folder).unwrap();
             let summary = index(small.port).await.unwrap();
             eprintln!("{id} with the default batch: {summary:?}");
