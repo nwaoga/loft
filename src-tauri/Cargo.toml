@@ -42,7 +42,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # Job object so llama-server processes die with the app.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Media", "Win32_Media_Audio", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell"] }
 # Windows' own OCR engine and PDF renderer, for images and scanned PDF pages
 # (the same `windows` crate Tauri already builds).
 windows = { version = "0.62", features = [

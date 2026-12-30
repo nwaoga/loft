@@ -28,6 +28,7 @@ mod runtime;
 mod store;
 mod usage;
 mod vision;
+mod voice;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -1903,6 +1904,13 @@ pub fn run() {
                 engines: engine::Coordinator::new(inference_settings, power::current()),
             });
 
+            let voice_dir = app.path().app_data_dir()?.join("voice");
+            // Dev aid (debug builds): LOFT_VOICE_DIR keeps the speech files
+            // somewhere else, so a test does not add to the real ones.
+            #[cfg(debug_assertions)]
+            let voice_dir = std::env::var_os("LOFT_VOICE_DIR").map(PathBuf::from).unwrap_or(voice_dir);
+            app.manage(voice::Voice::new(voice_dir));
+
             // Tray icon (the menu bar on macOS, the notification area on
             // Windows, an app indicator on Linux): Loft has no title bar, so
             // this is where Quit lives, and where Loft itself can live. Not
@@ -2061,12 +2069,22 @@ pub fn run() {
             get_autostart,
             set_autostart,
             dev_log,
+            voice::voice_status,
+            voice::voice_assets,
+            voice::voice_install,
+            voice::voice_cancel_install,
+            voice::voice_start_capture,
+            voice::voice_finish_capture,
+            voice::voice_cancel,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Loft");
 
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
+            if let Some(voice) = handle.try_state::<voice::Voice>() {
+                voice.cancel_all();
+            }
             if let Some(state) = handle.try_state::<AppState>() {
                 if let Ok(mut rt) = state.runtime.lock() {
                     rt.stop_all();

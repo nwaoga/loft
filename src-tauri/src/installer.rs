@@ -130,7 +130,7 @@ const MAX_UNPACKED: u64 = 6 * 1024 * 1024 * 1024;
 
 /// Download `archive` to `dest`, checking the size and SHA-256 as pinned.
 /// `on_bytes` gets the number of bytes received so far.
-async fn download(
+pub(crate) async fn download(
     archive: &Archive,
     dest: &Path,
     cancel: &(dyn Fn() -> bool + Send + Sync),

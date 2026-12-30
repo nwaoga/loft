@@ -778,14 +778,14 @@ fn binary_roots() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn no_console_window(cmd: &mut Command) {
+pub(crate) fn no_console_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(not(target_os = "windows"))]
-fn no_console_window(_cmd: &mut Command) {}
+pub(crate) fn no_console_window(_cmd: &mut Command) {}
 
 /// Windows: put the child in a job object that kills its processes when the
 /// last handle closes, i.e. when Loft exits for any reason.
