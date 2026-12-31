@@ -134,6 +134,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_id);
              CREATE TABLE IF NOT EXISTS stale_embeddings(
                  file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE
+             );
+             CREATE TABLE IF NOT EXISTS refresh_uncertain(
+                 folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE
              );",
         )
         .map_err(e)?;
@@ -213,7 +216,10 @@ impl Store {
     /// files likely affected so the next scan embeds them again (see
     /// `refresh`). Their chunks stay searchable until then, and folder
     /// statuses are untouched, so stopped and idle folders wait for Rebuild.
-    /// Replacing or deleting a file clears its mark. Returns how many.
+    /// The selection can miss files, and PDFs and pictures are refreshed from
+    /// stored text, so every folder that still has chunks is also marked
+    /// uncertain until Rebuild or Delete Index. Replacing or deleting a file
+    /// clears its stale mark. Returns how many files were marked stale.
     pub fn upgrade_embeddings(&mut self, version: u32) -> Result<usize, String> {
         let built_with: u32 = self
             .meta_get("embed_index_version")?
@@ -283,8 +289,30 @@ impl Store {
             [version.to_string()],
         )
         .map_err(e)?;
+        // Heuristic selection cannot prove the older index is complete.
+        tx.execute(
+            "INSERT OR IGNORE INTO refresh_uncertain(folder_id)
+             SELECT DISTINCT f.folder_id FROM files f JOIN chunks c ON c.file_id = f.id",
+            [],
+        )
+        .map_err(e)?;
         tx.commit().map_err(e)?;
         Ok(stale.len())
+    }
+
+    /// True when an older index was refreshed and this folder may still be
+    /// missing dense text until Rebuild.
+    pub fn needs_refresh_rebuild(&self, folder_id: i64) -> Result<bool, String> {
+        self.conn
+            .query_row("SELECT 1 FROM refresh_uncertain WHERE folder_id = ?1", [folder_id], |_| Ok(()))
+            .optional()
+            .map(|o| o.is_some())
+            .map_err(e)
+    }
+
+    /// The folder note that offers Rebuild after an uncertain older-index refresh.
+    pub fn refresh_rebuild_note() -> &'static str {
+        "This folder was indexed by an older version. The refresh can miss files, and text dropped from PDFs and pictures is not recovered. Rebuild to be sure."
     }
 
     /// True when `upgrade_embeddings` marked this file and it has not been
@@ -525,6 +553,8 @@ impl Store {
             )?;
         }
         tx.execute("DELETE FROM files WHERE folder_id = ?1", [id])
+            .map_err(e)?;
+        tx.execute("DELETE FROM refresh_uncertain WHERE folder_id = ?1", [id])
             .map_err(e)?;
         tx.execute("UPDATE folders SET status = 'idle' WHERE id = ?1", [id])
             .map_err(e)?;
@@ -845,6 +875,7 @@ mod tests {
         assert_eq!(store.upgrade_embeddings(EMBED_INDEX_VERSION).unwrap(), 0, "a fresh index");
         let current = Some(EMBED_INDEX_VERSION.to_string());
         assert_eq!(store.meta_get("embed_index_version").unwrap(), current);
+        assert!(!store.needs_refresh_rebuild(1).unwrap_or(false), "a fresh index is sure");
         store.ensure_embedding_space("nomic-embed-text-v1.5", 2).unwrap();
         let ready = store.add_folder("/docs").unwrap();
         let stopped = store.add_folder("/stopped").unwrap();
@@ -862,6 +893,7 @@ mod tests {
         put(&mut store, ready, "/docs/gappy.log", "text", prose(), 20_000);
         put(&mut store, stopped, "/stopped/book.xlsx", "sheet", table(), 9000);
         assert_eq!(store.upgrade_embeddings(EMBED_INDEX_VERSION).unwrap(), 0, "built by this version");
+        assert!(!store.needs_refresh_rebuild(ready).unwrap());
 
         // Two prose chunks that do not overlap: one between them is missing.
         let halves = [ChunkInput { text: prose(), page: None }, ChunkInput { text: format!("Afterwards {}", prose()), page: None }];
@@ -872,6 +904,9 @@ mod tests {
         assert_eq!(store.upgrade_embeddings(EMBED_INDEX_VERSION).unwrap(), 4);
         assert_eq!(store.meta_get("embed_index_version").unwrap(), current);
         assert_eq!(store.upgrade_embeddings(EMBED_INDEX_VERSION).unwrap(), 0, "only once");
+        assert!(store.needs_refresh_rebuild(ready).unwrap());
+        assert!(store.needs_refresh_rebuild(stopped).unwrap());
+        assert!(!store.needs_refresh_rebuild(idle).unwrap(), "an empty idle folder has nothing to rebuild");
         let stale = |store: &Store, folder, file: &str| store.has_stale_embeddings(folder, file).unwrap();
         assert!(!stale(&store, ready, "/docs/notes.txt"));
         assert!(!stale(&store, ready, "/docs/chart.png"));
@@ -886,6 +921,8 @@ mod tests {
         assert_eq!(store.file_hash("/docs/sales.csv").unwrap().as_deref(), Some("h"));
         assert_eq!(store.folder(stopped).unwrap().unwrap().status, "stopped");
         assert_eq!(store.folder(idle).unwrap().unwrap().status, "idle");
+        assert!(store.needs_refresh_rebuild(ready).unwrap(), "refreshing marked files does not clear the offer");
+        assert!(store.needs_refresh_rebuild(stopped).unwrap());
         let stored = store.stored_chunks(ready, "/docs/sales.csv").unwrap();
         assert_eq!((stored.len(), stored[0].0.page, stored[0].1.clone()), (1, Some(3), vec![0.25, -0.5]));
 
@@ -897,6 +934,9 @@ mod tests {
         store.delete_folder_index(stopped).unwrap();
         let left: i64 = store.conn.query_row("SELECT COUNT(*) FROM stale_embeddings", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+        assert!(!store.needs_refresh_rebuild(stopped).unwrap());
+        store.delete_folder_index(ready).unwrap();
+        assert!(!store.needs_refresh_rebuild(ready).unwrap());
 
         // A full rebuild for another model counts as current.
         store.meta_set("embed_index_version", "1").unwrap();
@@ -1142,6 +1182,103 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Time the one-time refresh selection and keyword-search build on a
+    /// generated index. Uses a temporary database, never the real loft.db.
+    ///   cargo test --lib store::tests::refresh_selection_and_keyword_build_timings -- --ignored --nocapture
+    #[test]
+    #[ignore = "timing run: builds a large temporary index"]
+    fn refresh_selection_and_keyword_build_timings() {
+        use crate::refresh::EMBED_INDEX_VERSION;
+        let path = temp_db("refresh-timing");
+        let mut store = Store::open(&path).unwrap();
+        store.ensure_embedding_space("nomic-embed-text-v1.5", 2).unwrap();
+        let folder = store.add_folder("/generated").unwrap();
+        store.set_folder_status(folder, "ready").unwrap();
+
+        const FILES: i64 = 400;
+        const CHUNKS: usize = 25;
+        let prose = "The harbour office keeps the tide tables beside the window and files each delivery note by date. ";
+        let dense = "sku,qty,price,total\nA-1001,12,4.50,54.00\nA-1002,8,19.00,152.00\nA-1003,3,7.25,21.75\n";
+        let overlapping = |text: &str| {
+            let mut pieces = Vec::new();
+            let mut start = 0;
+            while start < text.len() && pieces.len() < CHUNKS {
+                let mut end = (start + 800).min(text.len());
+                while end < text.len() && !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                pieces.push(text[start..end].to_string());
+                if end == text.len() {
+                    break;
+                }
+                start = end.saturating_sub(200);
+                while start < text.len() && !text.is_char_boundary(start) {
+                    start += 1;
+                }
+            }
+            pieces
+        };
+        {
+            let tx = store.conn.transaction().unwrap();
+            {
+                let mut file = tx
+                    .prepare(
+                        "INSERT INTO files(folder_id, path, hash, mtime, size, kind, indexed_at)
+                         VALUES (?1, ?2, 'h', 1, ?3, 'text', 1)",
+                    )
+                    .unwrap();
+                let mut chunk = tx
+                    .prepare("INSERT INTO chunks(file_id, ordinal, text, page) VALUES (?1, ?2, ?3, NULL)")
+                    .unwrap();
+                for i in 0..FILES {
+                    let text = if i % 10 == 0 { dense.repeat(280) } else { prose.repeat(180) };
+                    let pieces = overlapping(&format!("{text}{i}"));
+                    assert_eq!(pieces.len(), CHUNKS, "file {i}");
+                    file.execute(rusqlite::params![folder, format!("/generated/f{i}.txt"), text.len() as i64 + 8])
+                        .unwrap();
+                    let file_id = tx.last_insert_rowid();
+                    for (ordinal, piece) in pieces.iter().enumerate() {
+                        chunk.execute(rusqlite::params![file_id, ordinal as i64, piece]).unwrap();
+                    }
+                }
+            }
+            tx.commit().unwrap();
+        }
+        let chunks = store.chunk_count().unwrap();
+        assert_eq!(chunks, (FILES as usize * CHUNKS) as u32);
+        let bytes: i64 = store.conn.query_row("SELECT coalesce(sum(length(text)), 0) FROM chunks", [], |r| r.get(0)).unwrap();
+
+        store.forget_embed_index_version();
+        let started = std::time::Instant::now();
+        let marked = store.upgrade_embeddings(EMBED_INDEX_VERSION).unwrap();
+        let refresh_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert!(store.needs_refresh_rebuild(folder).unwrap());
+        assert!(marked > 0 && marked < FILES as usize, "marked {marked}");
+
+        store
+            .conn
+            .execute_batch("DROP TRIGGER chunks_fts_insert; DROP TRIGGER chunks_fts_delete; DROP TABLE fts_chunks;")
+            .unwrap();
+        drop(store);
+        let started = std::time::Instant::now();
+        let store = Store::open(&path).unwrap();
+        let fts_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let hits: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM fts_chunks WHERE fts_chunks MATCH 'harbour'", [], |r| r.get(0))
+            .unwrap();
+        assert!(hits > 0);
+
+        println!(
+            "refresh selection: {refresh_ms:.1} ms for {FILES} files, {chunks} chunks, {bytes} bytes, {marked} marked; keyword-search build: {fts_ms:.1} ms"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
     fn app_db() -> PathBuf {

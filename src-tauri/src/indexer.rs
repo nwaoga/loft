@@ -323,13 +323,24 @@ const EMBED_HEALTH_WAIT: Duration = Duration::from_secs(5);
 /// after that the file is given up on for this run (`Skip`, so nothing of it
 /// is stored and the next run reads it again), or the whole run is (`Fatal`)
 /// when the server has gone.
-async fn embed_or_stop(port: u16, inputs: &[String]) -> Result<Option<Vec<Vec<f32>>>, FileError> {
+async fn embed_or_stop(
+    port: u16,
+    inputs: &[String],
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<Vec<f32>>>, FileError> {
     let mut retried = false;
     loop {
-        match crate::embed::try_embed(port, inputs).await {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FileError::Cancelled);
+        }
+        match crate::embed::try_embed_until(port, inputs, Some(cancel)).await {
             Ok(vectors) => return Ok(Some(vectors)),
             Err(EmbedError::Rejected(_)) => return Ok(None),
+            Err(EmbedError::Cancelled) => return Err(FileError::Cancelled),
             Err(EmbedError::Unavailable(reason)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(FileError::Cancelled);
+                }
                 if !crate::runtime::wait_healthy(port, EMBED_HEALTH_WAIT).await {
                     return Err(FileError::Fatal("The embedding model stopped responding.".into()));
                 }
@@ -393,7 +404,7 @@ async fn embed_in_pieces(
             return Err(FileError::Cancelled);
         }
         let input = [embed_input(embed, file_name, piece)];
-        if let Some(vector) = embed_or_stop(embed.port, &input).await?.and_then(|mut v| v.pop()) {
+        if let Some(vector) = embed_or_stop(embed.port, &input, cancel).await?.and_then(|mut v| v.pop()) {
             pieces.push((piece.to_string(), vector));
             continue;
         }
@@ -456,7 +467,7 @@ async fn embed_batches(
             .iter()
             .map(|c| embed_input(embed, file_name, &c.text))
             .collect();
-        match embed_or_stop(embed.port, &inputs).await? {
+        match embed_or_stop(embed.port, &inputs, cancel).await? {
             Some(batch_vectors) => {
                 kept.extend(batch.iter().cloned());
                 vectors.extend(batch_vectors);
@@ -467,7 +478,7 @@ async fn embed_batches(
                 for (j, chunk) in batch.iter().enumerate() {
                     let source = i * EMBED_BATCH + j;
                     let whole = [embed_input(embed, file_name, &chunk.text)];
-                    let mut result = embed_or_stop(embed.port, &whole).await?;
+                    let mut result = embed_or_stop(embed.port, &whole, cancel).await?;
                     if result.is_none() {
                         if let Some(pieces) = embed_in_pieces(embed, file_name, &chunk.text, cancel).await? {
                             for (text, vector) in pieces {
@@ -478,7 +489,7 @@ async fn embed_batches(
                             continue;
                         }
                         let shorter = [embed_input(embed, file_name, truncate_chars(&chunk.text, 600))];
-                        result = embed_or_stop(embed.port, &shorter).await?;
+                        result = embed_or_stop(embed.port, &shorter, cancel).await?;
                     }
                     if let Some(vector) = result.and_then(|mut v| v.pop()) {
                         kept.push(chunk.clone());
@@ -1126,6 +1137,43 @@ mod tests {
         assert_eq!(joined, text, "every row is kept, in order");
         let expected: Vec<String> = kept.iter().map(|c| embed_input(&embed, "data.csv", &c.text)).collect();
         assert_eq!(*sent.lock().unwrap(), expected, "each vector is of the text stored with it");
+    }
+
+    /// Stop during a long embedding request: the run ends without waiting
+    /// for that request, and the unfinished file is not stored.
+    #[tokio::test]
+    async fn stop_interrupts_an_embedding_request() {
+        let port = fake_server(Arc::new(|path, body| {
+            if path == "/health" {
+                return Some((200, "{}".into()));
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            Some((200, vectors_for(body)))
+        }));
+        let dir = temp_dir("stop-embed");
+        std::fs::write(dir.join("notes.md"), "The interim report is due in March.").unwrap();
+        let (store, db) = fresh_store("stop-embed");
+        let folder = store.lock().unwrap().add_folder(&path_str(&dir)).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let started = std::time::Instant::now();
+        let embed = EmbedTarget { port, doc_prefix: String::new() };
+        let run = index_folder(store.clone(), folder, dir.clone(), embed, cancel, |_| {});
+        let stopper = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            stop.store(true, Ordering::Relaxed);
+        };
+        let (summary, _) = tokio::join!(run, stopper);
+        let summary = summary.unwrap();
+        assert!(summary.cancelled);
+        assert!(started.elapsed() < Duration::from_secs(2), "Stop waited for the embedding request");
+        assert!(
+            store.lock().unwrap().file_paths(folder).unwrap().is_empty(),
+            "a cancelled file is not stored as complete"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Store `path` as an older version might have: with `chunks` (or the

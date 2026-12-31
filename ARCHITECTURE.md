@@ -37,9 +37,15 @@ One desktop app, three kinds of process, all on one machine and talking over `12
 └─────────────────┘        └─────────────────┘        └─────────────────────┘
 ```
 
-Nothing leaves the computer except downloads that the user starts: model files from Hugging
+In Local mode, nothing leaves the computer except downloads that the user starts: model files from Hugging
 Face, the llama.cpp builds fetched by `npm run fetch-llama` at setup, and an optional engine
 (CUDA, OpenVINO) installed from Settings. The model servers listen on `127.0.0.1` only.
+
+Optional Codex, Claude and Grok brains run through installed, signed-in CLIs.
+`brain.rs` provides the answer transport (Codex app-server or structured CLI
+streams); `rag.rs` still prepares local retrieval, grounded prompts and recent
+conversation. Cloud requests send that prepared text to the selected provider.
+Loft retains the common chat/voice interface and history. See [Brains](docs/brains.md).
 
 **Why separate servers.** Embedding models pool their output and do not reliably serve chat
 completions from the same process, so chat and embeddings each get a `llama-server`. Using
@@ -146,8 +152,9 @@ fts_chunks(text)                      FTS5 index over chunks.text (no copy of th
   `stale_embeddings`, judged by an estimate of their token counts and by gaps between
   chunks. The next run re-embeds only the chunks that the server's `/tokenize` puts over
   512 tokens, or that are missing. PDFs and pictures are refreshed from their stored text.
-  The old chunks stay searchable until they are replaced. A new or reset index starts at
-  the current version.
+  The old chunks stay searchable until they are replaced. The selection can miss files, so
+  folders that still hold indexed text then show a note offering Rebuild. Stopped and idle
+  folders are not started. A new or reset index starts at the current version.
 
 ## Main flows
 
@@ -520,17 +527,24 @@ plan + what is running + what failed + busy? ──► decision (inference::deci
   changes it; it also rewrites the `[package]` version in `src-tauri/Cargo.toml` (Cargo.lock
   follows on the next build). Versions are numeric `MAJOR.MINOR.PATCH` because Windows'
   MSI format accepts nothing else.
-- **Release scripts are per platform**: `scripts/windows/` now, `scripts/macos/` next, each
-  writing to `releases/<platform>/<version>/`. The Windows one (`release.bat`, which selects
-  the MSVC tools, then `release.ps1`) checks prerequisites, sets the version, runs
-  `svelte-check` and `cargo test --lib`, builds with `tauri build --bundles nsis` (and `msi`
-  with `-Msi`), and copies the installer out with a SHA-256 and a `RELEASE.txt`. It refuses
-  to remake a version that exists, unless told to.
+- **Build scripts are per platform.** `scripts\win-build.bat` selects the MSVC tools and
+  runs `tauri build`, leaving the installer under `src-tauri\target\release\bundle\`.
+  `scripts/macos/build.sh` (Apple Silicon) and `scripts/linux/build.sh` (x64) check for
+  Node.js and Rust, run `npm install` and `npm run fetch-llama` when needed, build, and
+  print where the app, the `.dmg`, the `.deb` and the AppImage were written, all under
+  `src-tauri/target/release/bundle/`.
+- **The Windows release script**, `scripts/windows/release.bat` (`release.ps1`), is the one
+  that writes a versioned folder, `releases/windows/<version>/`. It checks prerequisites,
+  sets the version, runs `svelte-check` and `cargo test --lib`, builds with
+  `tauri build --bundles nsis` (and `msi` with `-Msi`), and copies the installer out with a
+  SHA-256 and a `RELEASE.txt`. It refuses to remake a version that exists, unless told to.
+  macOS and Linux have no equivalent yet.
 - **The installer** is Tauri's NSIS one: per-user, no administrator rights, into
   `%LOCALAPPDATA%\Loft`, with a Start-menu entry and an uninstaller. It carries the
   `binaries/` resources (llama.cpp CPU and Vulkan builds); models and optional engines are
-  downloaded by the app into `%APPDATA%\com.loft.desktop`, which installing or uninstalling
-  does not touch. Unsigned.
+  downloaded by the app into `%APPDATA%\com.loft.desktop`. Installing does not touch that
+  folder. Uninstall asks whether to remove it and keeps it unless the user ticks the box.
+  Unsigned.
 - **Icons** are made from `app-icon.svg` by `npm run icons` and checked in. The tray uses the
   app's own icon (`default_window_icon`). Shapes in the design are filled, with gradients in
   `userSpaceOnUse`: a gradient relative to a shape's own box disappears on a flat shape, and
@@ -577,5 +591,7 @@ names the script to run. The user's own folders and settings are not read or cha
 - An answer sees at most 6 excerpts, so "summarise everything" covers only what matched.
 - The conversation on screen is held by the UI and sent with each question; the core keeps
   no chat state between questions, only the saved history.
-- Chat history search is a scan (`LIKE`) of titles and messages: fine for hundreds of
-  conversations, not designed for many thousands.
+- Chat history search uses a full-text index of titles and messages, built on open for an
+  older history file. Matching stays a literal, case-insensitive substring of titles and
+  messages, and archived conversations stay out. It has been tested with dozens of
+  conversations, not thousands.

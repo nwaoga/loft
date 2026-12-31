@@ -61,7 +61,7 @@ scripts\windows\release.bat
 
 | File | What it is |
 |---|---|
-| `Loft_<version>_x64-setup.exe` | Per-user installer (no administrator) into `%LOCALAPPDATA%\Loft`, Start menu, and Installed apps. A newer installer replaces the older one. Settings, models, folders, and chats stay in `%APPDATA%\com.loft.desktop`. |
+| `Loft_<version>_x64-setup.exe` | Per-user installer (no administrator) into `%LOCALAPPDATA%\Loft`, Start menu, and Installed apps. A newer installer replaces the older one. Settings, models, folders, and chats stay in `%APPDATA%\com.loft.desktop`. Uninstall asks whether to remove that app-data folder. The box is unchecked, so the data is kept unless you tick it. A silent uninstall keeps the data. |
 | `SHA256SUMS.txt` | The installer's checksum. |
 | `RELEASE.txt` | Version, build date, llama.cpp release, which engines are inside. |
 

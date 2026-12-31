@@ -1,5 +1,7 @@
 //! Chat history: conversations, their messages, and the sources each answer
 //! was written from, kept in `chats.db` (SQLite) beside the index.
+//! Search uses a full-text index over titles and messages, built on open
+//! when an older history file does not have one yet.
 //!
 //! History is storage. It is not what the model sees: the UI shows a saved
 //! conversation in full, while each new question is sent with only the last
@@ -160,7 +162,15 @@ pub fn title_from(question: &str) -> String {
     title
 }
 
+/// A history search term as an FTS5 string: matched as written, never read
+/// as query syntax.
+fn fts_quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
 /// Escape `%`, `_` and `\` so user text is matched literally by LIKE.
+/// Used for searches shorter than a trigram, which the full-text index
+/// cannot look up.
 fn like_pattern(text: &str) -> String {
     let mut pattern = String::with_capacity(text.len() + 2);
     pattern.push('%');
@@ -172,6 +182,64 @@ fn like_pattern(text: &str) -> String {
     }
     pattern.push('%');
     pattern
+}
+
+fn ensure_history_fts(conn: &Connection) -> Result<(), String> {
+    let had_titles = conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE name = 'fts_history_titles'", [], |_| Ok(()))
+        .optional()
+        .map_err(e)?
+        .is_some();
+    let had_messages = conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE name = 'fts_history_messages'", [], |_| Ok(()))
+        .optional()
+        .map_err(e)?
+        .is_some();
+    conn.pragma_update(None, "recursive_triggers", "ON").map_err(e)?;
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS fts_history_titles USING fts5(
+             title,
+             content='conversations',
+             content_rowid='rowid',
+             tokenize='trigram'
+         );
+         CREATE VIRTUAL TABLE IF NOT EXISTS fts_history_messages USING fts5(
+             content,
+             content='messages',
+             content_rowid='rowid',
+             tokenize='trigram'
+         );
+         CREATE TRIGGER IF NOT EXISTS conversations_fts_insert AFTER INSERT ON conversations BEGIN
+             INSERT INTO fts_history_titles(rowid, title) VALUES (new.rowid, new.title);
+         END;
+         CREATE TRIGGER IF NOT EXISTS conversations_fts_delete AFTER DELETE ON conversations BEGIN
+             INSERT INTO fts_history_titles(fts_history_titles, rowid, title) VALUES ('delete', old.rowid, old.title);
+         END;
+         CREATE TRIGGER IF NOT EXISTS conversations_fts_update AFTER UPDATE OF title ON conversations BEGIN
+             INSERT INTO fts_history_titles(fts_history_titles, rowid, title) VALUES ('delete', old.rowid, old.title);
+             INSERT INTO fts_history_titles(rowid, title) VALUES (new.rowid, new.title);
+         END;
+         CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+             INSERT INTO fts_history_messages(rowid, content) VALUES (new.rowid, new.content);
+         END;
+         CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+             INSERT INTO fts_history_messages(fts_history_messages, rowid, content) VALUES ('delete', old.rowid, old.content);
+         END;
+         CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF content ON messages BEGIN
+             INSERT INTO fts_history_messages(fts_history_messages, rowid, content) VALUES ('delete', old.rowid, old.content);
+             INSERT INTO fts_history_messages(rowid, content) VALUES (new.rowid, new.content);
+         END;",
+    )
+    .map_err(e)?;
+    if !had_titles {
+        conn.execute("INSERT INTO fts_history_titles(fts_history_titles) VALUES ('rebuild')", [])
+            .map_err(e)?;
+    }
+    if !had_messages {
+        conn.execute("INSERT INTO fts_history_messages(fts_history_messages) VALUES ('rebuild')", [])
+            .map_err(e)?;
+    }
+    Ok(())
 }
 
 pub struct History {
@@ -225,6 +293,7 @@ impl History {
              );",
         )
         .map_err(e)?;
+        ensure_history_fts(&conn)?;
         Ok(History { conn })
     }
 
@@ -296,13 +365,31 @@ impl History {
                 let rows = stmt.query_map([], Self::row_to_conversation).map_err(e)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?
             }
-            Some(text) => {
+            Some(text) if text.chars().count() < 3 => {
                 let pattern = like_pattern(text);
                 let mut stmt = self
                     .conn
                     .prepare(&format!(
                         "{select} WHERE c.archived = 0 AND (c.title LIKE ?1 ESCAPE '\\'
                             OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content LIKE ?1 ESCAPE '\\')){order}"
+                    ))
+                    .map_err(e)?;
+                let rows = stmt.query_map([pattern], Self::row_to_conversation).map_err(e)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?
+            }
+            Some(text) => {
+                let pattern = fts_quote(text);
+                let mut stmt = self
+                    .conn
+                    .prepare(&format!(
+                        "{select} WHERE c.archived = 0 AND (
+                            c.rowid IN (SELECT rowid FROM fts_history_titles WHERE fts_history_titles MATCH ?1)
+                            OR EXISTS (
+                                SELECT 1 FROM messages m
+                                 WHERE m.conversation_id = c.id
+                                   AND m.rowid IN (SELECT rowid FROM fts_history_messages WHERE fts_history_messages MATCH ?1)
+                            )
+                        ){order}"
                     ))
                     .map_err(e)?;
                 let rows = stmt.query_map([pattern], Self::row_to_conversation).map_err(e)?;
@@ -740,6 +827,65 @@ mod tests {
         assert_eq!(title_from("élan vital?"), "Élan vital");
         assert_eq!(title_from("???"), "New conversation");
         assert_eq!(title_from(""), "New conversation");
+    }
+
+    #[test]
+    fn history_search_uses_the_full_text_index() {
+        let path = temp_db("fts");
+        // An older chats.db: conversations and messages, no full-text index.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversations(
+                     id TEXT PRIMARY KEY, title TEXT NOT NULL, title_manual INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, opened_at INTEGER,
+                     pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE messages(
+                     id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                     ordinal INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+                     created_at INTEGER NOT NULL, status TEXT NOT NULL, model TEXT, stats TEXT, error TEXT,
+                     UNIQUE(conversation_id, ordinal)
+                 );
+                 INSERT INTO conversations(id, title, created_at, updated_at) VALUES
+                     ('keep', 'Harbour rota', 1, 2),
+                     ('gone', 'Archived notes', 1, 3),
+                     ('other', 'Garden plan', 1, 1);
+                 UPDATE conversations SET archived = 1 WHERE id = 'gone';
+                 INSERT INTO messages(id, conversation_id, ordinal, role, content, created_at, status) VALUES
+                     ('m1', 'keep', 0, 'user', 'Who is on the Saturday shift?', 1, 'complete'),
+                     ('m2', 'keep', 1, 'assistant', 'Ioana covers the harbour desk.', 2, 'complete'),
+                     ('m3', 'gone', 0, 'user', 'Secret archived budget_2026', 1, 'complete'),
+                     ('m4', 'other', 0, 'user', 'Where are the tomato plants?', 1, 'complete');",
+            )
+            .unwrap();
+        }
+
+        let h = History::open(&path).unwrap();
+        let titles = |q: &str| h.list(Some(q)).unwrap().into_iter().map(|c| c.title).collect::<Vec<_>>();
+        assert_eq!(titles("harbour"), ["Harbour rota"], "title and message, case-insensitively");
+        assert_eq!(titles("SATURDAY"), ["Harbour rota"]);
+        assert_eq!(titles("Ioana"), ["Harbour rota"]);
+        assert_eq!(titles("tomato"), ["Garden plan"]);
+        assert!(titles("budget_2026").is_empty(), "archived conversations stay out of search");
+        assert!(titles("Archived").is_empty());
+        assert!(titles("100%").is_empty());
+        assert_eq!(titles("Io").len(), 1, "a search shorter than a trigram still matches literally");
+        assert_eq!(h.list(None).unwrap().len(), 2, "archived conversations stay out of the list");
+
+        h.rename("keep", "Desk notes").unwrap();
+        assert!(titles("Harbour rota").is_empty(), "the old title leaves the index");
+        assert_eq!(titles("Desk notes"), ["Desk notes"]);
+        assert_eq!(titles("harbour desk"), ["Desk notes"], "messages still match after a rename");
+
+        assert!(h.delete("other").unwrap());
+        assert!(titles("tomato").is_empty());
+        drop(h);
+
+        let h = History::open(&path).unwrap();
+        assert_eq!(h.list(Some("Ioana")).unwrap().len(), 1, "the index is kept across reopen");
+        drop(h);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

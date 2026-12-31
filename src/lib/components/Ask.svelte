@@ -15,6 +15,9 @@
   import { visualState } from "../voice/controller";
   import { voicePrefs } from "../voice/prefs.svelte";
   import type { AskOutcome } from "../voice/types";
+  import { BRAINS } from "../brains";
+  import { brainPrefs, brainChoice, saveBrain } from "../brains.svelte";
+  import { saveChatOptions } from "../chat-options.svelte";
 
   let {
     ready = true,
@@ -58,6 +61,7 @@
 
   /** One question and its answer, as shown in the conversation. */
   interface TurnView {
+    brain?: string;
     id: number;
     question: string;
     answer: string;
@@ -152,6 +156,7 @@
       } else if (shown.length) {
         const t = shown[shown.length - 1];
         t.answer = m.content;
+        t.brain = m.model ?? undefined;
         t.sources = m.sources;
         t.stats = m.stats ?? null;
         t.status = m.status;
@@ -261,9 +266,11 @@
     // Turns that never got an answer (stopped at once, failed) are not context;
     // and with "Remember conversation context" off, nothing is.
     const history = chatOptions.remember
-      ? turns.filter((t) => t.answer.trim() && !t.error).map((t) => ({ question: t.question, answer: t.answer }))
+      ? turns.filter((t) => t.answer.trim() && !t.error && t.status === "complete").map((t) => ({ question: t.question, answer: t.answer }))
       : [];
-    turns.push({ id: nextId++, question: q, answer: "", sources: [], sourcesOpen: null, stats: null, error: "", status: null, saveNote: "" });
+    const chosenBrain = brainChoice();
+    const brainName = BRAINS.find((b) => b.id === chosenBrain.provider)?.name ?? "Local";
+    turns.push({ id: nextId++, brain: chosenBrain.model ? `${brainName}/${chosenBrain.model}` : brainName, question: q, answer: "", sources: [], sourcesOpen: null, stats: null, error: "", status: null, saveNote: "" });
     const turn = turns[turns.length - 1];
     // The answer belongs to the conversation that is on screen now. If that
     // is replaced before it ends (New chat), it must not follow.
@@ -292,6 +299,7 @@
           conversation: conversation?.id ?? null,
           save: saving,
           retry: again,
+          brain: chosenBrain,
           // The question is stored before the answer starts: from here on
           // this is a saved conversation with a name.
           onSaved: (saved) => {
@@ -301,7 +309,9 @@
           },
         },
       );
-      if (!stream) turn.answer = held;
+      // The final response is authoritative if native events and the command
+      // response were delivered in different webview tasks.
+      turn.answer = res.answer;
       turn.sources = res.sources;
       turn.stats = res.stats ?? null;
       turn.status = res.status ?? "complete";
@@ -515,6 +525,23 @@
     {/if}
   </div>
 
+  <div class="brain-bar">
+    <label>Brain
+      <select aria-label="Brain" bind:value={brainPrefs.provider} disabled={busy} onchange={() => { stopVoice(); saveBrain(); }}>
+        {#each BRAINS as brain}<option value={brain.id}>{brain.name}</option>{/each}
+      </select>
+    </label>
+    <label>Answers
+      <select aria-label="Answer scope" value={chatOptions.filesOnly ? "files" : "general"} disabled={busy} onchange={(e) => { stopVoice(); chatOptions.filesOnly = e.currentTarget.value === "files"; saveChatOptions(); }}>
+        <option value="files">My files</option><option value="general">Files + general knowledge</option>
+      </select>
+    </label>
+    <button onclick={() => (ui.tab = "settings")} title="Brain connection and model settings">Setup</button>
+  </div>
+  {#if brainPrefs.provider !== "local"}
+    <p class="brain-notice">Cloud · {BRAINS.find((b) => b.id === brainPrefs.provider)?.name} receives your question, recent conversation and relevant file excerpts.</p>
+  {/if}
+
   {#if drop.note}
     <div class="drop-note" class:warn={drop.note.tone === "warn"} role="status">
       <span class="drop-note-text">{drop.note.text}</span>
@@ -542,6 +569,7 @@
       {@const last = i === turns.length - 1}
       <section class="turn" class:last>
         <p class="question">{t.question}</p>
+        {#if t.brain}<p class="brain-attribution">Answered by {t.brain}</p>{/if}
 
         {#if t.error}
           <div class="error">{t.error}</div>
@@ -753,6 +781,12 @@
 </div>
 
 <style>
+  .brain-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 11.5px; }
+  .brain-bar label { display: flex; align-items: center; gap: 6px; }
+  .brain-bar select { color: var(--text); background: var(--field-bg); border: 1px solid var(--notch-border); border-radius: 6px; padding: 5px; max-width: 200px; }
+  .brain-bar button { margin-left: auto; color: var(--text-dim); }
+  .brain-notice { color: var(--text-faint); font-size: 11px; line-height: 1.4; }
+  .brain-attribution { color: var(--text-faint); font-size: 10.5px; margin: -4px 0 8px; }
   /* The conversation scrolls; the question box stays at the bottom. */
   .ask {
     position: relative;

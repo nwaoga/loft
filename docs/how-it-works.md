@@ -52,7 +52,11 @@ What happens when something goes wrong part-way:
   so OCR and picture descriptions are not run again. The old chunks stay searchable until
   the new ones replace them. Stopped folders are not started; Rebuild covers them. If the
   model cannot give exact lengths, every chunk long enough to have been over the limit is
-  embedded again. The
+  embedded again. The selection can miss a file, and chunks dropped from PDFs and pictures
+  are not recovered, so after that refresh Loft cannot be sure an older index is complete.
+  Each folder that still has indexed text then shows a note offering **Rebuild**. Stopped
+  and idle folders are not rebuilt on their own. The note stays until you rebuild that
+  folder or delete its index. The
   version is kept in the index as `embed_index_version`, and a new index, or one rebuilt for
   another embedding model, starts out current.
 - **Part of the folder cannot be opened** (a network share that dropped, a cloud folder that
@@ -168,8 +172,10 @@ after "When does the pilot start?" works. **New chat** starts over.
   matter: see [Chat history](#chat-history).
 - Before searching, the chat model rewrites a follow-up into a question that stands on its own
   ("Where does the pilot start?"), because searching for "Where?" finds nothing useful. If the
-  rewrite is unusable, or a message such as "tell me about it" comes back unchanged, the
-  previous question is searched for together with the new one. This
+  rewrite is unusable, a message such as "tell me about it" comes back unchanged, or a
+  follow-up that left out the subject (such as "When is the interim report due?") comes
+  back unchanged, the previous question is searched for together with the new one. A
+  question that starts a new topic is left on that topic. This
   costs one short extra model call per follow-up; a first question skips it.
 - **Asking for more.** "Tell me more", "more detail please", "explain it in depth", "what
   else?" and similar get a fuller answer for that turn. It is written as **Detailed**, whatever
@@ -199,7 +205,8 @@ opens the history too) and **New chat**.
   reopened.
 - **The history panel** lays over the conversation; the window does not change size.
   Conversations are grouped by date, newest first, with the open one marked. Search covers
-  titles and everything that was said. The ⋯ menu renames (a name you gave is never replaced
+  titles and everything that was said, matching the text as typed. Archived conversations
+  stay out of the list and the search. The ⋯ menu renames (a name you gave is never replaced
   by an automatic one) and deletes (after asking). Up and Down move through the list from the
   search box, Enter opens, Esc backs out.
 - **Resuming** shows a conversation exactly as it was saved (nothing is asked of the model

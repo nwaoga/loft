@@ -1,5 +1,13 @@
 # Known gaps
 
+**Optional cloud brains:** Codex and Grok have been exercised with installed CLIs
+on Windows, including synthetic conversation switching, cancellation, and the real
+webview selector/history flow without local models. Claude's parser and error paths
+are unit-tested, but a live Claude reply has not been verified because the installed
+CLI is signed out. macOS/Linux CLI discovery and process-group cleanup have not been
+run. Voice questions use the same Ask path; physical microphone/speaker behavior
+was not repeated as part of the brain-switching checks. See [Brains](brains.md).
+
 [HANDOVER.md](../HANDOVER.md) sets out what was verified on which system, what was not, and how
 to check the rest on other hardware and operating systems.
 
@@ -46,8 +54,8 @@ to check the rest on other hardware and operating systems.
   one** (the 80-file check further down). In the app,
   a question naming an account number that one file holds cited that file although its
   similarity was below the floor, and off-topic questions were still declined. It has not
-  been measured on a real folder, and the one-time full-text build for an existing large
-  index has not been timed.
+  been measured on a real folder. The one-time full-text build is timed with the refresh
+  selection further down.
 - **macOS power detection via `pmset` has not been verified on this Windows review machine**,
   or on a real Retina Mac. Loft polls `pmset -g batt` every 30 seconds and treats an unread
   result as unknown, which it already treats as mains power.
@@ -85,20 +93,37 @@ to check the rest on other hardware and operating systems.
   are not recovered, because those are refreshed from stored text. Some unaffected files are
   read again and have their tokens counted. An index with many dense files can take a
   while to refresh, especially on the CPU, and choosing the files reads every stored chunk
-  once at launch. The refresh is covered by unit tests and by the real-model test
+  once at launch. After that refresh, Loft cannot be sure an older index is complete, so
+  each folder that still has indexed text shows a note offering Rebuild. Stopped and idle
+  folders are not rebuilt automatically. The note stays until that folder is rebuilt or its
+  index is deleted. An index that had already been stamped current before this note existed
+  does not get the note. The refresh is covered by unit tests and by the real-model test
   `dense_text_is_embedded_whole`. Rebuild covers anything missed. The larger limit was tried with Nomic and
   EmbeddingGemma on Vulkan and the CPU, not with BGE-M3, CUDA or Metal. OpenVINO keeps 512,
-  and there long chunks are split into smaller ones. Very dense text is slow to embed on the CPU, and Stop waits for
-  the request in progress. A question close to the 2,000-character limit that is nearly all
-  digits or symbols can still be too long to embed.
-- **Chat history has only been tested with dozens of conversations**, not thousands; search
-  is a plain scan of titles and messages, with no full-text index.
+  and there long chunks are split into smaller ones. Very dense text is slow to embed on the CPU. Stop drops the
+  embedding request in progress when the client can cancel it; the unfinished file is not stored as complete.
+  A question close to the 2,000-character limit that is nearly all digits or symbols is shortened or split for
+  search rather than failing the question.
+- **Chat history has only been tested with dozens of conversations**, not thousands. Search
+  uses a full-text index over titles and messages, built when an older history file is
+  opened. Matching stays literal and case-insensitive, and archived conversations stay out
+  of the list and the search. A search of one or two characters still uses a short scan,
+  because the index looks up pieces of three characters.
+- **Refresh selection and the keyword-search build were timed on a generated index**, not
+  on a real folder. A temporary database held 400 text files and 10,000 overlapping chunks
+  (8,000,000 bytes of stored text). In a release test build, choosing the files to refresh
+  took 42.1 ms and marked 40 of those files; a debug build took 167.5 ms. Opening that
+  index without its keyword-search table, which rebuilds the full-text index, took 45.9 ms
+  in release and 89.2 ms in debug. The real `loft.db` was not used. A larger or denser
+  index will take longer, and launch still waits for both of those steps.
 - **Per-model engine choices are not implemented**: the plugged-in and battery choices apply
   to whichever chat model is selected.
 - **Unsigned installers**, no auto-updater.
 - Models, the index (`loft.db`) and the model selection live in the app-data folder named
   after the bundle identifier `com.loft.desktop` (on Windows: `%APPDATA%\com.loft.desktop`).
-  Uninstalling does not remove it.
+  The Windows NSIS uninstaller asks whether to remove that folder. The box is unchecked, so
+  the data stays unless you tick it; a silent uninstall keeps it. That ask has not been
+  clicked through on a real profile. The optional MSI uninstaller was not checked.
 - Picture descriptions were judged on about a dozen pictures (stock wallpapers, drawn charts,
   a document), not on personal photos, and only with SmolVLM 500M. A larger vision model
   would describe more accurately; none is in the catalog yet.

@@ -176,6 +176,11 @@ pub struct Coordinator {
     /// True from launch until the engines have been looked for and the
     /// models started (or found to be unstartable) for the first time.
     starting: AtomicBool,
+    /// Chat and embedding ports last warmed, so a later reconcile does not
+    /// repeat the work.
+    warmed: Mutex<(Option<u16>, Option<u16>)>,
+    /// A warm-up is already running.
+    warming: AtomicBool,
     power_tx: UnboundedSender<PowerSource>,
     power_rx: Mutex<Option<UnboundedReceiver<PowerSource>>>,
 }
@@ -188,6 +193,8 @@ impl Coordinator {
             transition: Arc::new(tokio::sync::Mutex::new(())),
             activity: Activity::default(),
             starting: AtomicBool::new(true),
+            warmed: Mutex::new((None, None)),
+            warming: AtomicBool::new(false),
             power_tx,
             power_rx: Mutex::new(Some(power_rx)),
         }
@@ -734,6 +741,80 @@ pub async fn reconcile(app: &AppHandle, reason: &str) {
     state.engines.starting.store(false, Ordering::SeqCst);
     drop(_transition); // so the status that goes out says "settled"
     emit_status(app);
+    // Pay the first-token cost now, off the UI thread, if the models are up.
+    spawn_warmup(app.clone());
+}
+
+/// Start a warm-up of whichever chat and embedding models are already
+/// running. Does not download anything, and does not wait for the result.
+pub fn spawn_warmup(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        warm_ready_models(&app).await;
+    });
+}
+
+fn ready_port(rt: &crate::runtime::Runtime, kind: ServerKind) -> Option<u16> {
+    if rt.state_of(kind) == ServerState::Ready {
+        rt.port_of(kind)
+    } else {
+        None
+    }
+}
+
+/// One short request to each ready model, so the first question is less
+/// likely to pay the cold-start cost. Skips a model that is not running,
+/// a performance test, and a pair of ports that have already been warmed.
+async fn warm_ready_models(app: &AppHandle) {
+    if app.state::<AppState>().engines.warming.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let outcome = warm_ready_models_inner(app).await;
+    app.state::<AppState>().engines.warming.store(false, Ordering::SeqCst);
+    if let Err(err) = outcome {
+        eprintln!("Loft: model warm-up skipped: {err}");
+    }
+}
+
+async fn warm_ready_models_inner(app: &AppHandle) -> Result<(), String> {
+    let (chat_port, embed_port, warmed_chat, warmed_embed, embed_busy, chat_busy) = {
+        let state = app.state::<AppState>();
+        if state.bench.running() || state.engines.settling() {
+            return Ok(());
+        }
+        let (chat_port, embed_port) = {
+            let rt = state.runtime.lock().unwrap();
+            (ready_port(&rt, ServerKind::Chat), ready_port(&rt, ServerKind::Embed))
+        };
+        let (warmed_chat, warmed_embed) = *state.engines.warmed.lock().unwrap();
+        (
+            chat_port,
+            embed_port,
+            warmed_chat,
+            warmed_embed,
+            state.engines.activity.busy(Engine::Embed),
+            state.engines.activity.busy(Engine::Chat),
+        )
+    };
+    if chat_port.is_none() && embed_port.is_none() {
+        return Ok(());
+    }
+    // Indexing uses the embedding server after launch; that run is itself
+    // the embedding warm-up. The chat model is warmed on its own so the
+    // first question does not wait for indexing to finish.
+    if let Some(port) = embed_port {
+        if warmed_embed != Some(port) && !embed_busy {
+            crate::embed::embed_one(port, "warmup").await?;
+            app.state::<AppState>().engines.warmed.lock().unwrap().1 = Some(port);
+        }
+    }
+    if let Some(port) = chat_port {
+        if warmed_chat != Some(port) && !chat_busy {
+            let messages = serde_json::json!([{ "role": "user", "content": "Reply with the single word: ready" }]);
+            crate::rag::stream_chat(port, &messages, 4, 0.0, &|| false, |_| {}).await?;
+            app.state::<AppState>().engines.warmed.lock().unwrap().0 = Some(port);
+        }
+    }
+    Ok(())
 }
 
 /// The result of the last transition for `engine`, as an error to hand back
@@ -843,6 +924,8 @@ pub fn supervise(app: AppHandle) {
         let mut crashes: HashMap<Engine, (u32, Instant)> = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
+            // A warm-up skipped because a server was busy is tried again here.
+            spawn_warmup(app.clone());
             let state = app.state::<AppState>();
             if state.engines.in_transition() {
                 continue; // a transition is handling the servers right now

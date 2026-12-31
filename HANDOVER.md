@@ -8,6 +8,29 @@ Read [README.md](README.md) for what Loft is and how it is used, and
 
 ## 1. What is in this version
 
+**Optional brain switching:** Ask and Voice can use Local, Codex, Claude or Grok.
+Settings holds account checks, sign-in instructions and an optional model ID per
+provider. Local remains the default; cloud mode visibly discloses that questions,
+recent conversation and retrieved excerpts go to the selected provider. Retrieval
+and embeddings stay local. General questions can run without local models.
+History records each answer's provider/model, and switching carries recent
+completed conversation rather than provider session state. See
+[Choosing a brain](docs/brains.md) for implementation and test commands.
+
+Verified on this Windows checkout: 32 frontend tests, Svelte check with no errors
+or warnings, production frontend build, and 140 backend tests (18 ignored).
+Live Codex and Grok connection tests passed. The account-backed switching test
+passed for both providers, including general conversation without an index or
+local model and cancellation during startup. `scripts/smoke-brains.js` passed in
+the real native webview with separate test database and WebView2 directories:
+selector, Codex-to-Grok context, saved provider labels and Stop. It also caught a
+native-event ordering issue; the final command response now supplies authoritative
+answer text, and the frontend ignores late events after completion.
+Claude's CLI is installed but signed out, so a live Claude reply remains
+unverified. Physical microphone/speaker checks and macOS/Linux provider execution
+were not repeated for this change. The native build has four existing dead-code
+warnings; the frontend build has Tauri chunk-import advisories.
+
 | Piece | What it does | Main files |
 |---|---|---|
 | **Performance, battery and engines** | A choice of engine (llama.cpp build) and device for mains and for battery; automatic switching on a power change; fallback on or off; "Try another engine now" and "Try NPU now"; optional engines (CUDA, OpenVINO) installed from Settings with pinned checksums; "Test performance" with recommendations. What is shown as running is read from the model server's own log. | `src-tauri/src/{inference,engine,runtime,hardware,power,installer,bench}.rs`, `src-tauri/engines.json`, `src/lib/components/{Performance,Benchmark}.svelte`, `scripts/{fetch-llama.mjs,make-engines-manifest.py}` |
@@ -164,8 +187,9 @@ Smaller changes that came out of testing, worth knowing about:
     questions the files do not answer, including off-topic ones that only a keyword hit sent
     to the model. Neither the script nor that test is in the repository. **Not verified:**
     any real folder; whether opening an existing large index for the first time stalls at
-    launch (the one-time full-text build has not been timed). The 1-in-100 rule and the
-    3-hit limit are first guesses.
+    launch. A generated temporary index of 400 files and 10,000 chunks rebuilt keyword
+    search in 45.9 ms in a release test build; see `docs/known-gaps.md`. The 1-in-100 rule
+    and the 3-hit limit are first guesses.
   - **Markdown answers, Copy and Retry.** Answers are rendered by `src/lib/markdown.ts`
     (no dependency; everything the model wrote is escaped before a tag is added; links are
     text with the address as a tooltip, not clickable). Copy copies the answer's Markdown.
@@ -395,8 +419,9 @@ Known differences, by design or by omission:
 
 - `node scripts/fetch-llama.mjs cuda` / `openvino`: same rules as the in-app installer, but
   not themselves run for those two engines.
-- Chat history with thousands of conversations (search is a plain scan), and the one-time
-  import of the conversation an older build kept in local storage.
+- Chat history with thousands of conversations (search uses a full-text index, tested with
+  dozens of conversations), and the one-time import of the conversation an older build kept
+  in local storage.
 - Per-model engine choices: not implemented.
 
 ## 4. Setting up on another machine

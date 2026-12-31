@@ -9,6 +9,7 @@
   import Performance from "./Performance.svelte";
   import Icon from "./Icon.svelte";
   import VoiceSettings from "./VoiceSettings.svelte";
+  import BrainSettings from "./BrainSettings.svelte";
   import { previewVoice, refreshVoice, voice } from "../voice/app-voice.svelte";
 
   let autostart = $state(false);
@@ -88,6 +89,7 @@
 </script>
 
 <div class="settings">
+  <section><BrainSettings /></section>
   <section>
     <div class="section-label">Theme</div>
     <div class="themes" role="radiogroup" aria-label="Theme">

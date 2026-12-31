@@ -8,6 +8,7 @@
 // M5: RAG answers — retrieve, grounded prompt, streamed answer, sources.
 
 mod bench;
+mod brain;
 mod chunk;
 mod embed;
 mod engine;
@@ -858,6 +859,8 @@ fn ready_port(rt: &Runtime, kind: ServerKind) -> Option<u16> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AskDone {
+    /// Authoritative text, including a final event that arrived after the reply.
+    answer: String,
     sources: Vec<rag::Source>,
     /// Context usage; absent when the model was not called or was stopped.
     stats: Option<rag::Stats>,
@@ -959,7 +962,10 @@ async fn ask(
     conversation: Option<String>,
     save: Option<bool>,
     retry: Option<bool>,
+    brain: Option<brain::Brain>,
 ) -> Result<AskDone, String> {
+    let brain = brain.unwrap_or_default();
+    brain.validate()?;
     let history = history.unwrap_or_default();
     let options = options.unwrap_or_default();
     let request = request.unwrap_or_default();
@@ -971,7 +977,7 @@ async fn ask(
         if state.bench.running() {
             return Err("Loft is testing engine performance. Ask again when the test has finished.".into());
         }
-        let model = state.selection.lock().unwrap().chat.clone();
+        let model = if brain.provider == brain::Provider::Local { state.selection.lock().unwrap().chat.clone() } else { Some(brain.label()) };
         // The folders Loft answers about: named when a request is declined.
         let folders: Vec<String> = state
             .store
@@ -995,8 +1001,14 @@ async fn ask(
                 format!("The {name} model isn't running. Download and select one in Settings.")
             }
         };
-        let embed_port = ready_port(&rt, ServerKind::Embed).ok_or_else(|| not_ready(ServerKind::Embed, "embedding"))?;
-        let chat_port = ready_port(&rt, ServerKind::Chat).ok_or_else(|| not_ready(ServerKind::Chat, "chat"))?;
+        let embed_port = match ready_port(&rt, ServerKind::Embed) {
+            Some(port) => port,
+            None if !options.files_only => 0,
+            None => return Err(not_ready(ServerKind::Embed, "embedding")),
+        };
+        let chat_port = if brain.provider == brain::Provider::Local {
+            ready_port(&rt, ServerKind::Chat).ok_or_else(|| not_ready(ServerKind::Chat, "chat"))?
+        } else { 0 };
         // How to phrase a question for the embedding model in use, and
         // where its "not relevant" line is.
         let embedder = rt.embed.as_ref().and_then(|s| state.entry(&s.model_id));
@@ -1007,6 +1019,7 @@ async fn ask(
         (
             state.store.clone(),
             rag::Endpoints {
+                brain,
                 embed_port,
                 chat_port,
                 query_prefix,
@@ -1082,11 +1095,12 @@ async fn ask(
     // that is "stopped", whatever had been written, never "complete".
     let stopped = still_mine.load(Ordering::SeqCst) != my_gen;
     let (status, error) = match &result {
+        _ if stopped => (history::Status::Stopped, None),
         Err(e) => (history::Status::Failed, Some(e.clone())),
-        Ok(_) if stopped => (history::Status::Stopped, None),
         Ok(_) => (history::Status::Complete, None),
     };
     let mut done = AskDone {
+        answer: result.as_ref().map(|out| out.answer.clone()).unwrap_or_else(|_| written.lock().unwrap().clone()),
         sources: match &result {
             Ok(outcome) => outcome.sources.clone(),
             Err(_) => found.lock().unwrap().clone(),
@@ -1989,6 +2003,9 @@ pub fn run() {
                 })
                 .await;
                 engine::reconcile(&handle, "startup").await;
+                // Warm the models that just started, without holding up the UI
+                // or downloading anything that is not already selected.
+                engine::spawn_warmup(handle.clone());
 
                 // From here on: restart a server if its process dies, and
                 // switch profile when the power source changes.
@@ -2016,6 +2033,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            brain::brain_status,
             get_runtime_status,
             get_inference,
             set_inference_settings,

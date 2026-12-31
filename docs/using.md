@@ -17,6 +17,13 @@ Folders marks with a **Loft library** badge. A drop says which files were queued
 indexing, kept without indexing, already in Loft, or could not be added.
 Ctrl/Cmd+Shift+Space summons the notch.
 
+The **Brain** selector above Ask chooses Local, Codex, Claude or Grok for typed
+and spoken questions. Configure connections and optional model IDs in
+**Settings → Brain**. **My files** requires the local embedding model;
+**Files + general knowledge** can answer without local models when using a cloud
+brain. Cloud brains receive the question, recent conversation and relevant file
+excerpts. See [Choosing a brain](brains.md).
+
 On a folder, **Rebuild**, **Delete indexed data**, and **Remove** ask for confirmation.
 **Stop indexing** ends a run that is in progress or still waiting. The folder then shows
 **Indexing stopped** and stays that way until you rebuild it. Dropping files still copies
@@ -44,6 +51,13 @@ Settings also holds:
   battery, trying another engine (or the NPU) on the spot, and a performance test. See
   [Engines, performance and battery](engines.md).
 - **Launch at login** and **Quit** (Quit is on the tray icon too).
+
+## Uninstall
+
+On Windows, uninstall Loft from Installed apps or with the uninstaller in `%LOCALAPPDATA%\Loft`.
+The confirm page asks **Remove Loft app data: models, index, chats and settings**. Leave that
+box unchecked to keep `%APPDATA%\com.loft.desktop`. Tick it only if you want that folder
+removed. A silent uninstall keeps the folder.
 
 ## Icons
 

@@ -30,6 +30,8 @@
   import { voicePrefs } from "./lib/voice/prefs.svelte";
   import { placement } from "./lib/placement.svelte";
   import { untrack } from "svelte";
+  import { brainPrefs, brainConnections, refreshBrains } from "./lib/brains.svelte";
+  import { chatOptions } from "./lib/chat-options.svelte";
 
   let runtime = $state<RuntimeStatus | null>(null);
   let folders = $state<FolderInfo[] | null>(null);
@@ -209,12 +211,14 @@
   }
 
   const ready = $derived(
-    runtime ? runtime.chat === "ready" && runtime.embed === "ready" : false,
+    runtime ? (brainPrefs.provider !== "local"
+      ? brainConnections.statuses[brainPrefs.provider]?.installed !== false && brainConnections.statuses[brainPrefs.provider]?.authenticated !== false
+      : runtime.chat === "ready") && (!chatOptions.filesOnly || runtime.embed === "ready") : false,
   );
   const statusClass = $derived(
     !runtime
       ? "loading"
-      : runtime.chat === "error" || runtime.embed === "error"
+      : (brainPrefs.provider === "local" && runtime.chat === "error") || (chatOptions.filesOnly && runtime.embed === "error")
         ? "bad"
         : ready
           ? "good"
@@ -222,6 +226,10 @@
             ? "loading"
             : "idle",
   );
+  $effect(() => {
+    const provider = brainPrefs.provider;
+    untrack(() => { if (provider !== "local") void refreshBrains(provider); });
+  });
 
   const indexing = $derived(
     (folders ?? []).some((f) => f.status === "indexing" || f.status === "pending"),
@@ -229,8 +237,15 @@
 
   // One-line summary for the panel's status bar.
   const statusText = $derived.by(() => {
+    if (brainPrefs.provider !== "local") {
+      const name = brainPrefs.provider.charAt(0).toUpperCase() + brainPrefs.provider.slice(1);
+      const connection = brainConnections.statuses[brainPrefs.provider];
+      if (connection?.installed === false) return `${name} · Setup needed`;
+      if (connection?.authenticated === false) return `${name} · Sign in needed`;
+      if (ready) return `${name} · Cloud brain`;
+    }
     if (!runtime) return "Starting…";
-    if (runtime.chat === "error" || runtime.embed === "error") return "A model failed to start";
+    if ((brainPrefs.provider === "local" && runtime.chat === "error") || (chatOptions.filesOnly && runtime.embed === "error")) return "A model failed to start";
     if (!ready) {
       return runtime.chat === "loading" || runtime.embed === "loading"
         ? "Loading models…"
@@ -247,6 +262,13 @@
 
   // What stands between the user and an answer, if anything, and where to fix it.
   const askHint = $derived.by((): { text: string; tab?: Tab } | null => {
+    if (brainPrefs.provider !== "local") {
+      const connection = brainConnections.statuses[brainPrefs.provider];
+      if (connection && (!connection.installed || connection.authenticated === false)) return { text: connection.message, tab: "settings" };
+      if (chatOptions.filesOnly && runtime?.embed !== "ready") return { text: "Start an embedding model for file answers, or choose Files + general knowledge.", tab: "settings" };
+      return null;
+    }
+    if (!chatOptions.filesOnly && runtime?.chat === "ready") return null;
     if (!runtime) return { text: "Starting…" };
     if (runtime.chat === "error" || runtime.embed === "error") {
       return { text: runtime.message ?? "A model failed to start. Select it again in Settings.", tab: "settings" };

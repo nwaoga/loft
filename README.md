@@ -17,6 +17,11 @@
 
 <p align="center">A local RAG notch that answers questions about the files in folders you choose — fully offline, on llama.cpp.</p>
 
+Loft also supports optional **Codex, Claude and Grok brains** for typed and spoken
+questions. Local stays the default; choosing a cloud brain sends the question,
+recent conversation and relevant file excerpts to that provider.
+See [Choosing a brain](docs/brains.md) for setup and switching.
+
 <p align="center">
   <a href="#quick-start"><strong>Quick start</strong></a>
   &nbsp;·&nbsp;
@@ -31,7 +36,7 @@
 
 ## Download
 
-**Windows (x64).** Open the [latest release](https://github.com/nwaoga/loft/releases/latest) and look under **Assets** for the x64 setup executable or the optional MSI. Verify the download against `SHA256SUMS.txt` before running it. The `.exe` installs for the current user (no administrator needed) and adds Loft to the Start menu. Settings, models and indexes are kept in `%APPDATA%\com.loft.desktop`. The installer is unsigned, so Windows SmartScreen may warn: choose More info, then Run anyway.
+**Windows (x64).** Open the [latest release](https://github.com/nwaoga/loft/releases/latest) and look under **Assets** for the x64 setup executable or the optional MSI. Verify the download against `SHA256SUMS.txt` before running it. The `.exe` installs for the current user (no administrator needed) and adds Loft to the Start menu. Settings, models and indexes are kept in `%APPDATA%\com.loft.desktop`. Uninstall asks whether to remove that folder and keeps it unless you agree. The installer is unsigned, so Windows SmartScreen may warn: choose More info, then Run anyway.
 
 **macOS and Linux.** No installer in this release yet. Build from source: see [Build](#build).
 
@@ -62,7 +67,9 @@ These builds are unsigned. macOS and Windows may warn you the first time. The ap
 
 ## Build
 
-Each script checks for Node.js and Rust, runs `npm install` and `npm run fetch-llama` if they have not been run yet, builds a release, and prints where the result was written. Run the one-time steps yourself first if you prefer; the scripts skip them when they are already done.
+On Windows, run `npm install` and `npm run fetch-llama` first. `scripts\win-build.bat` then selects the MSVC tools and runs the Tauri build; the installer is left under `src-tauri\target\release\bundle\`.
+
+The macOS and Linux scripts check for Node.js and Rust (and the Xcode command-line tools, or the Linux libraries), run `npm install` and `npm run fetch-llama` if they have not been run yet, build a release, and print where the result was written. They stop with a message on the wrong system.
 
 | System | Command | Output |
 |---|---|---|
@@ -80,7 +87,7 @@ Prerequisites (MSVC tools on Windows, Xcode command-line tools on macOS, the sys
 
 ## On your machine
 
-Loft runs llama.cpp on this computer. A question does not call a cloud API and does not need an API key. Two local `llama-server` processes do the work: one for chat, one for embeddings (embedding models don't reliably share a process with chat).
+With **Local** selected, Loft runs llama.cpp on this computer. A question does not call a cloud API and does not need an API key. Two local `llama-server` processes do the work: one for chat, one for embeddings (embedding models don't reliably share a process with chat). Optional cloud brains replace the chat provider; file indexing and retrieval remain local.
 
 <p align="center">
   <img src="docs/screenshots/notch.png" width="320" alt="The Loft notch, collapsed: a green dot, the name, and Ask your files" />

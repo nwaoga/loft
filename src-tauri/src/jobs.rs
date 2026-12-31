@@ -417,7 +417,7 @@ fn run_note(failed: u32, partial: u32, unscanned: u32) -> Option<String> {
 mod note_tests {
     use super::{
         auto_index_on_embed_ready, folders_returned_from_missing, left_alone_until_rebuild,
-        missing_folder_ids, needs_resuming, pictures_to_reread, process_drop, run_note,
+        folder_note, missing_folder_ids, needs_resuming, pictures_to_reread, process_drop, run_note,
         should_index_when_added, should_reindex_after_picture_change, status_after_user_cancel,
     };
 
@@ -441,6 +441,13 @@ mod note_tests {
         assert!(!left_alone_until_rebuild("pending"));
         assert!(!needs_resuming(status_after_user_cancel()));
         assert!(!auto_index_on_embed_ready(status_after_user_cancel()));
+        let offer = folder_note(None, true).unwrap();
+        assert!(offer.contains("Rebuild"), "{offer}");
+        assert_eq!(folder_note(Some("1 file could not be read.".into()), false).as_deref(), Some("1 file could not be read."));
+        let both = folder_note(Some("1 file could not be read.".into()), true).unwrap();
+        assert!(both.starts_with("1 file could not be read."));
+        assert!(both.contains("Rebuild"));
+        assert!(folder_note(None, false).is_none());
 
         let path = std::env::temp_dir().join(format!(
             "loft-cancel-{}-{}.db",
@@ -1087,13 +1094,24 @@ fn should_index_when_added(status: &str) -> bool {
 
 // ------------------------------ commands ---------------------------------
 
+fn folder_note(run: Option<String>, uncertain: bool) -> Option<String> {
+    let rebuild = uncertain.then_some(crate::store::Store::refresh_rebuild_note());
+    match (run, rebuild) {
+        (Some(run), Some(rebuild)) => Some(format!("{run} {rebuild}")),
+        (Some(run), None) => Some(run),
+        (None, Some(rebuild)) => Some(rebuild.to_string()),
+        (None, None) => None,
+    }
+}
+
 fn folder_info(state: &AppState, row: crate::store::FolderRow) -> FolderInfo {
     let is_library = Path::new(&row.path) == state.library_dir.as_path();
+    let uncertain = state.store.lock().unwrap().needs_refresh_rebuild(row.id).unwrap_or(false);
     FolderInfo {
         id: row.id.to_string(),
         progress: state.index.progress.lock().unwrap().get(&row.id).cloned(),
         error: state.index.errors.lock().unwrap().get(&row.id).cloned(),
-        note: state.index.notes.lock().unwrap().get(&row.id).cloned(),
+        note: folder_note(state.index.notes.lock().unwrap().get(&row.id).cloned(), uncertain),
         path: row.path,
         status: row.status,
         file_count: row.file_count,

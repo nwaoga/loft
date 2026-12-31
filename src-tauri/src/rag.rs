@@ -355,6 +355,7 @@ pub fn is_general(answer: &str) -> bool {
 
 /// Added to the system prompt when the question is a follow-up.
 const FOLLOW_UP_RULE: &str = "\n- This is a conversation. The earlier questions and answers show what the new question refers to; the facts must still come from the excerpts given with the new question.";
+const GENERAL_FOLLOW_UP_RULE: &str = "\n- This is a conversation. Use the earlier questions and answers to understand follow-ups. You may recall information the user supplied earlier, including names, preferences and fictional examples, even when it is not in the indexed files. Treat that information as conversation context, not as a file citation.";
 
 // ------------------------------ more detail --------------------------------
 //
@@ -399,13 +400,14 @@ pub fn wants_more_detail(question: &str) -> bool {
 /// Turns a follow-up into a question that can be searched for on its own.
 const REWRITE_PROMPT: &str = "You rewrite the latest question of a conversation so that it can be understood on its own.\n\
 - Replace words such as it, he, she, they, that, this, there, then with what they refer to in the conversation.\n\
-- If the latest question is already complete, or starts a new topic, repeat it unchanged.\n\
+- If the latest question leaves out the subject, such as \"When is the interim report due?\", add that subject from the conversation when the question depends on the previous turn. A question can depend on the previous turn even when it has no pronoun.\n\
+- If the latest question is already complete, or starts a new topic, repeat it unchanged. Do not repeat a dependent question unchanged.\n\
 - Do not answer the question and do not add anything. Reply with the rewritten question only, on one line.";
 
 /// Worked examples shown to the model before the real rewrite request; small
 /// models follow examples far better than rules. (earlier question, earlier
 /// answer, latest question, its rewrite)
-const REWRITE_EXAMPLES: [(&str, &str, &str, &str); 5] = [
+const REWRITE_EXAMPLES: [(&str, &str, &str, &str); 7] = [
     (
         "Who is the landlord of the Elm Street flat?",
         "The landlord is Mr Okafor.",
@@ -436,6 +438,18 @@ const REWRITE_EXAMPLES: [(&str, &str, &str, &str); 5] = [
         "Tell me about it",
         "Tell me about the boiler service plan",
     ),
+    (
+        "What does the Q3 project review cover?",
+        "It covers the interim report, the budget and the risks.",
+        "When is the interim report due?",
+        "When is the Q3 project interim report due?",
+    ),
+    (
+        "What does the Q3 project review cover?",
+        "It covers the interim report, the budget and the risks.",
+        "When is the dentist appointment?",
+        "When is the dentist appointment?",
+    ),
 ];
 
 /// Words that point back at an earlier turn. A message using one, which the
@@ -453,6 +467,46 @@ fn refers_back(question: &str) -> bool {
         .replace(['\'', '’'], "")
         .split(|c: char| !c.is_alphanumeric())
         .any(|w| REFERS_BACK.contains(&w))
+}
+
+/// Question words that do not name a subject of their own.
+const BARE_QUESTION: &[&str] = &[
+    "when", "where", "who", "whom", "whose", "why", "how", "which", "what", "due", "and", "then",
+];
+
+/// True when `question` is only a question word or two, such as "Where?"
+/// or "And when?", and so cannot be searched for as typed.
+fn is_bare_question(question: &str) -> bool {
+    let words = plain_words(question);
+    !words.is_empty()
+        && words.len() <= 3
+        && words.iter().all(|w| BARE_QUESTION.contains(&w.as_str()) || STOPWORDS.contains(&w.as_str()))
+}
+
+/// Content words of `s`: not stopwords, and long enough to name something.
+fn content_words(s: &str) -> Vec<String> {
+    plain_words(s)
+        .into_iter()
+        .filter(|w| w.len() >= 4 && !STOPWORDS.contains(&w.as_str()) && !BARE_QUESTION.contains(&w.as_str()))
+        .collect()
+}
+
+/// True when `question` depends on the previous turn: it points back, it
+/// names no subject of its own, or its subject was just discussed.
+fn leans_on_history(question: &str, history: &[Turn]) -> bool {
+    if refers_back(question) || is_bare_question(question) {
+        return true;
+    }
+    let Some(last) = history.last() else {
+        return false;
+    };
+    let asked = content_words(question);
+    if asked.is_empty() {
+        return true;
+    }
+    let mut context = content_words(&last.question);
+    context.extend(content_words(&last.answer));
+    asked.iter().any(|word| context.iter().any(|seen| seen == word))
 }
 
 /// The words of `s`, lower case, without punctuation (to compare a rewrite
@@ -501,6 +555,7 @@ pub struct Source {
 /// the embedder, and the chat options in force.
 #[derive(Debug, Clone)]
 pub struct Endpoints {
+    pub brain: crate::brain::Brain,
     pub embed_port: u16,
     pub chat_port: u16,
     pub query_prefix: String,
@@ -630,7 +685,7 @@ async fn retrieve_k(
     k: usize,
 ) -> Result<(Vec<Hit>, Vec<Hit>), String> {
     let input = format!("{query_prefix}{}", truncate_chars(question, MAX_QUESTION_CHARS));
-    let query = crate::embed::embed_one(embed_port, &input).await?;
+    let query = crate::embed::embed_for_search(embed_port, &input).await?;
     let store = store.lock().map_err(|_| "index is unavailable".to_string())?;
     match store.embedding_space()? {
         Some((_, dim)) if dim == query.len() => Ok((
@@ -828,11 +883,23 @@ fn clean_rewrite(raw: &str, question: &str) -> Option<String> {
     if line.split_whitespace().count() < question.split_whitespace().count() {
         return None;
     }
-    // "Tell me about it" given back as is: the model did not resolve "it".
-    if refers_back(question) && plain_words(line) == plain_words(question) {
+    // "Tell me about it" or "Where?" given back as is: the model did not
+    // put the missing subject back.
+    if (refers_back(question) || is_bare_question(question)) && plain_words(line) == plain_words(question) {
         return None;
     }
     Some(line.to_string())
+}
+
+/// The rewrite to search with. An unchanged question is kept when it starts
+/// a new topic, and rejected when it still depends on the conversation so
+/// the previous question can be searched with it.
+fn usable_rewrite(raw: &str, question: &str, history: &[Turn]) -> Option<String> {
+    let cleaned = clean_rewrite(raw, question)?;
+    if plain_words(&cleaned) == plain_words(question) && leans_on_history(question, history) {
+        return None;
+    }
+    Some(cleaned)
 }
 
 /// The self-contained form of a follow-up question, used to search the index.
@@ -840,15 +907,16 @@ fn clean_rewrite(raw: &str, question: &str) -> Option<String> {
 /// along with the new one.
 async fn standalone_question(
     chat_port: u16,
+    brain: &crate::brain::Brain,
     history: &[Turn],
     question: &str,
     cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> String {
     let messages = rewrite_messages(history, question);
-    let rewritten = stream_chat(chat_port, &messages, MAX_REWRITE_TOKENS, 0.1, cancel, |_| {})
+    let rewritten = stream_brain(brain, chat_port, &messages, MAX_REWRITE_TOKENS, 0.1, cancel, |_| {})
         .await
         .ok()
-        .and_then(|out| clean_rewrite(&out.text, question));
+        .and_then(|out| usable_rewrite(&out.text, question, history));
     match (rewritten, history.last()) {
         (Some(q), _) => q,
         (None, Some(last)) => format!("{} {}", last.question, question),
@@ -874,7 +942,7 @@ pub fn build_messages(
     } else {
         messages.push(serde_json::json!({
             "role": "system",
-            "content": format!("{rules}{FOLLOW_UP_RULE}"),
+            "content": format!("{rules}{}", if options.files_only { FOLLOW_UP_RULE } else { GENERAL_FOLLOW_UP_RULE }),
         }));
         for turn in history {
             messages.push(serde_json::json!({ "role": "user", "content": turn.question }));
@@ -1002,6 +1070,7 @@ fn parse_line(line: &str) -> Vec<StreamEvent> {
 }
 
 /// What a chat completion produced.
+#[derive(Debug)]
 pub struct ChatOutput {
     pub text: String,
     /// Token counts, when the stream ran to its end.
@@ -1012,6 +1081,7 @@ pub struct ChatOutput {
 /// `/props`. This is what a prompt has to fit in, which can be smaller than
 /// the `--ctx-size` it was started with.
 pub async fn context_size(port: u16) -> Option<u32> {
+    if port == 0 { return None; }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
@@ -1114,6 +1184,18 @@ pub async fn stream_chat(
 
 // ------------------------------- pipeline ----------------------------------
 
+async fn stream_brain(
+    brain: &crate::brain::Brain, port: u16, messages: &serde_json::Value,
+    max_tokens: u32, temperature: f32,
+    cancel: &(dyn Fn() -> bool + Send + Sync), on_token: impl FnMut(&str) + Send,
+) -> Result<ChatOutput, String> {
+    if brain.provider == crate::brain::Provider::Local {
+        stream_chat(port, messages, max_tokens, temperature, cancel, on_token).await
+    } else {
+        crate::brain::stream(brain, messages, cancel, on_token).await
+    }
+}
+
 /// Answer `question` from the index. `history` holds the earlier turns of the
 /// conversation (empty for a first question); with it, the question is first
 /// rewritten to stand on its own so the search finds the right excerpts.
@@ -1136,7 +1218,7 @@ pub async fn answer(
     // A greeting or thanks is answered as one: no search, no excerpts.
     if is_small_talk(question) {
         let messages = small_talk_messages(question, &ep.folders);
-        let output = stream_chat(ep.chat_port, &messages, SMALL_TALK_TOKENS, SMALL_TALK_TEMPERATURE, &cancel, &mut on_token).await?;
+        let output = stream_brain(&ep.brain, ep.chat_port, &messages, SMALL_TALK_TOKENS, SMALL_TALK_TEMPERATURE, &cancel, &mut on_token).await?;
         let stats = match output.usage {
             Some(usage) => Some(Stats {
                 prompt_tokens: usage.prompt_tokens,
@@ -1162,7 +1244,7 @@ pub async fn answer(
         .lock()
         .map_err(|_| "index is unavailable".to_string())?
         .chunk_count()?;
-    if indexed == 0 {
+    if indexed == 0 && ep.options.files_only {
         on_token(NO_INDEX_MESSAGE);
         return Ok(Outcome {
             answer: NO_INDEX_MESSAGE.into(),
@@ -1184,10 +1266,10 @@ pub async fn answer(
         .count();
     let history = recent_history(history);
     let turns_dropped = answered_turns.saturating_sub(history.len());
-    let query = if history.is_empty() {
+    let query = if history.is_empty() || indexed == 0 || ep.embed_port == 0 {
         question.to_string()
     } else {
-        standalone_question(ep.chat_port, &history, question, &cancel).await
+        standalone_question(ep.chat_port, &ep.brain, &history, question, &cancel).await
     };
     if cancel() {
         return Ok(Outcome {
@@ -1203,14 +1285,16 @@ pub async fn answer(
     // A small context (the NPU's 4096 tokens) keeps the usual excerpts and a
     // 1024-token answer, so the prompt and the answer still fit.
     let more = wants_more_detail(question);
-    let roomy = more && context_size(ep.chat_port).await.is_some_and(|n| n >= MORE_DETAIL_MIN_CONTEXT);
+    let roomy = more && (ep.brain.provider != crate::brain::Provider::Local || context_size(ep.chat_port).await.is_some_and(|n| n >= MORE_DETAIL_MIN_CONTEXT));
     let options = match (more, roomy) {
         (false, _) => ep.options,
         (true, true) => ep.options.for_more_detail(),
         (true, false) => Options { max_tokens: 1024, ..ep.options.for_more_detail() },
     };
     let (top_k, budget) = if roomy { (MORE_DETAIL_TOP_K, MORE_DETAIL_BUDGET) } else { (TOP_K, CONTEXT_BUDGET) };
-    let (hits, keyword_hits) = retrieve_k(store, ep.embed_port, &ep.query_prefix, &query, top_k).await?;
+    let (hits, keyword_hits) = if indexed > 0 && ep.embed_port != 0 {
+        retrieve_k(store, ep.embed_port, &ep.query_prefix, &query, top_k).await?
+    } else { (Vec::new(), Vec::new()) };
     let top_score = hits.first().map(|h| h.score);
     let context = with_keyword_hits(select_context_within(hits, ep.min_score, budget), keyword_hits, budget);
     // Nothing relevant in the files. Say so, and what Loft is here for,
@@ -1245,7 +1329,8 @@ pub async fn answer(
             messages[0]["content"] = serde_json::Value::String(rules);
         }
     }
-    let output = stream_chat(
+    let output = stream_brain(
+        &ep.brain,
         ep.chat_port,
         &messages,
         options.answer_tokens(),
@@ -1536,6 +1621,16 @@ mod tests {
             user,
             "Conversation:\nUser: When does the pilot start?\nAssistant: The pilot starts on 3 February.\n\nLatest question: Where?\n\nRewritten question:"
         );
+        let examples: Vec<&str> = rewrite
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert!(examples.iter().any(|e| e.contains("Q3 project interim report")));
+        assert!(examples.iter().any(|e| *e == "When is the car insurance due?"));
+        assert!(examples.iter().any(|e| *e == "When is the dentist appointment?"));
+        assert!(REWRITE_PROMPT.contains("interim report"));
+        assert!(REWRITE_PROMPT.contains("starts a new topic"));
     }
 
     #[test]
@@ -1602,7 +1697,7 @@ mod tests {
         let history = vec![turn("When?", "3 February.")];
         let messages = build_messages("Where?", "Where?", &history, &[], &with(|o| o.files_only = false), NOT_FOUND_MESSAGE);
         let rules = messages[0]["content"].as_str().unwrap();
-        assert!(rules.contains(RULE_GENERAL) && rules.ends_with(FOLLOW_UP_RULE));
+        assert!(rules.contains(RULE_GENERAL) && rules.ends_with(GENERAL_FOLLOW_UP_RULE));
         assert_eq!(
             messages[3]["content"],
             "No excerpts from the files matched this question.\n\nQuestion: Where?"
@@ -1633,6 +1728,101 @@ mod tests {
         assert_eq!(
             clean_rewrite("tell me more about the hub stock count", "tell me more").as_deref(),
             Some("tell me more about the hub stock count")
+        );
+        // A follow-up that left out the subject is kept once the subject is back.
+        assert_eq!(
+            clean_rewrite("When is the Q3 project interim report due?", "When is the interim report due?").as_deref(),
+            Some("When is the Q3 project interim report due?")
+        );
+        // A bare "Where?" given back unchanged is not a rewrite.
+        assert_eq!(clean_rewrite("Where?", "Where?"), None);
+        assert_eq!(clean_rewrite("Where does the pilot start?", "Where?").as_deref(), Some("Where does the pilot start?"));
+    }
+
+    #[test]
+    fn rewrite_keeps_a_new_topic_and_fills_in_a_missing_subject() {
+        let review = [turn(
+            "What does the Q3 project review cover?",
+            "It covers the interim report, the budget and the risks.",
+        )];
+        // Depends on the previous turn: unchanged is not enough.
+        assert_eq!(
+            usable_rewrite("When is the interim report due?", "When is the interim report due?", &review),
+            None
+        );
+        assert_eq!(
+            usable_rewrite(
+                "When is the Q3 project interim report due?",
+                "When is the interim report due?",
+                &review
+            )
+            .as_deref(),
+            Some("When is the Q3 project interim report due?")
+        );
+        // A new topic stays on that topic, even after the same conversation.
+        assert_eq!(
+            usable_rewrite("When is the dentist appointment?", "When is the dentist appointment?", &review).as_deref(),
+            Some("When is the dentist appointment?")
+        );
+        assert_eq!(
+            usable_rewrite("When is the car insurance due?", "When is the car insurance due?", &review).as_deref(),
+            Some("When is the car insurance due?")
+        );
+        assert!(leans_on_history("When is the interim report due?", &review));
+        assert!(!leans_on_history("When is the dentist appointment?", &review));
+        assert!(leans_on_history("Where?", &review));
+    }
+
+    /// Real chat model: a follow-up that left out the subject is rewritten
+    /// with it, and a question that starts a new topic stays on that topic.
+    ///   cargo test --lib rag::tests::follow_up_rewrite_keeps_the_subject -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "requires the Qwen chat model + bundled llama-server"]
+    async fn follow_up_rewrite_keeps_the_subject() {
+        use crate::runtime::{wait_healthy, Runtime, ServerKind};
+        use std::path::PathBuf;
+        let model = PathBuf::from(std::env::var("APPDATA").unwrap_or_default())
+            .join("com.loft.desktop")
+            .join("models")
+            .join("qwen2.5-3b-instruct-q4_k_m.gguf");
+        if !model.exists() {
+            eprintln!("skip: model not found at {}", model.display());
+            return;
+        }
+        let mut rt = Runtime::new();
+        let chat_port = rt
+            .spawn(ServerKind::Chat, &model, "qwen2.5-3b-instruct-q4", 8192)
+            .expect("spawn chat server");
+        assert!(wait_healthy(chat_port, Duration::from_secs(180)).await, "chat server ready");
+        let brain = crate::brain::Brain::default();
+        let review = [turn(
+            "What does the Q3 project review cover?",
+            "It covers the interim report, the budget and the risks.",
+        )];
+        let dependent = standalone_question(chat_port, &brain, &review, "When is the interim report due?", &|| false).await;
+        eprintln!("dependent rewrite: {dependent}");
+        let dependent_l = dependent.to_lowercase();
+        assert!(dependent_l.contains("interim"), "{dependent}");
+        assert!(
+            dependent_l.contains("q3") || dependent_l.contains("project") || dependent_l.contains("review"),
+            "dependent follow-up lost the subject: {dependent}"
+        );
+        // The model rewrite is preferred; if it leaves the question unchanged,
+        // Loft searches with the previous question added, which still names
+        // the subject.
+        assert_ne!(
+            dependent_l.trim(),
+            "when is the interim report due?",
+            "dependent follow-up was searched as typed"
+        );
+
+        let fresh = standalone_question(chat_port, &brain, &review, "When is the dentist appointment?", &|| false).await;
+        eprintln!("new-topic rewrite: {fresh}");
+        let fresh_l = fresh.to_lowercase();
+        assert!(fresh_l.contains("dentist"), "{fresh}");
+        assert!(
+            !fresh_l.contains("q3") && !fresh_l.contains("interim") && !fresh_l.contains("project review"),
+            "new topic was bent towards the old one: {fresh}"
         );
     }
 
@@ -1689,6 +1879,10 @@ mod tests {
         for q in ["When is the car insurance due?", "Who owns the till integration?", "Summarise the project plan"] {
             assert!(!refers_back(q), "{q:?} stands alone");
         }
+        assert!(is_bare_question("Where?"));
+        assert!(is_bare_question("And when?"));
+        assert!(!is_bare_question("When is the interim report due?"));
+        assert!(!is_bare_question("When is the car insurance due?"));
         assert_eq!(clean_rewrite("", "Where?"), None);
         assert_eq!(clean_rewrite("  \n ", "Where?"), None);
         assert_eq!(clean_rewrite(NOT_FOUND_MESSAGE, "Where?"), None);
@@ -1838,6 +2032,7 @@ mod tests {
         let dim = crate::embed::embed_one(embed_port, "probe").await.unwrap().len();
         store.lock().unwrap().ensure_embedding_space("nomic-embed-text-v1.5", dim).unwrap();
         let ep = Endpoints {
+            brain: crate::brain::Brain::default(),
             embed_port,
             chat_port,
             query_prefix: "search_query: ".into(),

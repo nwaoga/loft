@@ -33,6 +33,7 @@ import type {
 } from "./types";
 
 import type { AnswerOptions } from "./chat-options.svelte";
+import type { BrainChoice } from "./brains";
 
 export const isTauri = (): boolean =>
   typeof window !== "undefined" &&
@@ -893,6 +894,7 @@ export async function ask(
     /** The question is the conversation's last one, asked again: its saved
      *  turn is replaced, not added to. */
     retry?: boolean;
+    brain?: BrainChoice;
     /** The question has been stored: here is its conversation. */
     onSaved?: (conversation: Conversation) => void;
   },
@@ -903,19 +905,20 @@ export async function ask(
     // listened to: text from an answer that was just stopped cannot land here.
     const request = crypto.randomUUID();
     let answer = "";
+    let finished = false;
     const unToken = await listen<{ request: string; text: string }>("ask:token", (e) => {
-      if (e.payload.request !== request) return;
+      if (finished || e.payload.request !== request) return;
       answer += e.payload.text;
       onToken(e.payload.text);
     });
     const unSources = await listen<{ request: string; sources: Source[] }>("ask:sources", (e) => {
-      if (e.payload.request === request) onSources?.(e.payload.sources);
+      if (!finished && e.payload.request === request) onSources?.(e.payload.sources);
     });
     const unSaved = await listen<{ request: string; conversation: Conversation }>("ask:saved", (e) => {
-      if (e.payload.request === request) saving?.onSaved?.(e.payload.conversation);
+      if (!finished && e.payload.request === request) saving?.onSaved?.(e.payload.conversation);
     });
     try {
-      const done = await invoke<Omit<AskResult, "answer">>("ask", {
+      const done = await invoke<AskResult>("ask", {
         question,
         history,
         options,
@@ -923,9 +926,11 @@ export async function ask(
         conversation: saving?.conversation ?? null,
         save: saving?.save ?? false,
         retry: saving?.retry ?? false,
+        brain: saving?.brain ?? { provider: "local", model: "" },
       });
-      return { answer, ...done };
+      return { ...done, answer: done.answer ?? answer };
     } finally {
+      finished = true;
       unToken();
       unSources();
       unSaved();
