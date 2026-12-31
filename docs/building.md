@@ -75,10 +75,11 @@ Vulkan from `src-tauri/binaries/` are inside the installer.
 
 ## macOS
 
-**Apple Silicon is the verified target.** The `macos-15` CI job (arm64) fetches the Metal
-engine, and `npm run tauri build` produces an ad-hoc-signed `Loft.app` and
-`Loft_<version>_aarch64.dmg`. There is no Metal build for Intel. **Intel Macs** have a
-pinned CPU engine (`mac-x64` in `engines.json`) and have not been built or run.
+**Apple Silicon is the verified target.** On a `macos-15` Apple Silicon machine (arm64,
+14 November 2026), `npm run fetch-llama` fetched the Metal engine, and `npm run tauri build`
+produced an ad-hoc-signed `Loft.app` and `Loft_<version>_aarch64.dmg`. There is no Metal
+build for Intel. **Intel Macs** have a pinned CPU engine (`mac-x64` in `engines.json`) and
+have not been built or run.
 
 **Prerequisites.** Xcode command-line tools, Node.js, and Rust.
 
@@ -93,13 +94,18 @@ npm run tauri dev
 **Release:**
 
 ```bash
-npm run tauri build
+scripts/macos/build.sh
 ```
+
+The script checks for Node.js, Rust and the Xcode command-line tools, runs `npm install`
+and `npm run fetch-llama` if needed, then `npm run tauri build`, and prints where the app
+and the disk image were written. It refuses to run on anything but an Apple Silicon Mac.
+The same build by hand is `npm run tauri build`.
 
 The app is `src-tauri/target/release/bundle/macos/Loft.app`. The disk image is
 `src-tauri/target/release/bundle/dmg/Loft_<version>_aarch64.dmg` on Apple Silicon.
-There is no `scripts/macos/` release script yet; CI stops at that bundle. The bundled
-`llama-server` on the runner was the Metal build, still reporting llama.cpp `b12110`.
+The bundled `llama-server` in that run was the Metal build, still reporting llama.cpp
+`b12110`. The script itself has not been run on a Mac yet.
 
 **Signing.** Ad-hoc, not an Apple Developer ID. Gatekeeper may say the app is from an
 unidentified developer, or that it is damaged. See
@@ -107,7 +113,7 @@ unidentified developer, or that it is damaged. See
 
 ## Linux
 
-**x64 is the verified target.** On Ubuntu 24.04, `npm run tauri -- build --bundles deb,appimage`
+**x64 is the verified target.** On Ubuntu 24.04 (14 November 2026), `npm run tauri -- build --bundles deb,appimage`
 produced `Loft_0.1.1_amd64.deb` (73.32 MiB) and `Loft_0.1.1_amd64.AppImage` (105.35 MiB).
 The binary taken out of the deb opened. It was not installed with `dpkg`. **arm64** has
 pinned CPU and Vulkan engines (`linux-arm64` in `engines.json`) and has not been built or run.
@@ -141,8 +147,15 @@ window manager is running, so a bare Xvfb session is not enough for a normal des
 **Release:**
 
 ```bash
-npm run tauri -- build --bundles deb,appimage
+scripts/linux/build.sh
 ```
+
+The script checks for Node.js, Rust and the libraries above (it does not install system
+packages; install them first), runs `npm install` and `npm run fetch-llama` if needed, then
+`npm run tauri -- build --bundles deb,appimage`, and prints where the packages were
+written. It refuses to run on anything but x64 Linux. The same build by hand is
+`npm run tauri -- build --bundles deb,appimage`. The script itself has not been run on
+Linux yet.
 
 | File | Where |
 |---|---|
@@ -150,8 +163,8 @@ npm run tauri -- build --bundles deb,appimage
 | `Loft_<version>_amd64.AppImage` | `src-tauri/target/release/bundle/appimage/` |
 
 The release binary before bundling is `src-tauri/target/release/loft`. CPU and Vulkan from
-`src-tauri/binaries/` are inside the package. There is no `scripts/linux/` release script
-and no `releases/linux/` folder yet.
+`src-tauri/binaries/` are inside the package. There is no versioned `releases/linux/`
+folder like the Windows release script makes.
 
 **Signing.** Unsigned. There is no Gatekeeper or SmartScreen step. The macOS and Windows
 warnings, and what to do about them, are in

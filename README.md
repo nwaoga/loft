@@ -20,6 +20,8 @@
 <p align="center">
   <a href="#quick-start"><strong>Quick start</strong></a>
   &nbsp;·&nbsp;
+  <a href="#build"><strong>Build</strong></a>
+  &nbsp;·&nbsp;
   <a href="#on-your-machine"><strong>On your machine</strong></a>
   &nbsp;·&nbsp;
   <a href="docs/building.md"><strong>Building</strong></a>
@@ -31,7 +33,7 @@
 
 **Windows (x64).** Open the [latest release](https://github.com/nwaoga/loft/releases/latest) and look under **Assets** for the x64 setup executable or the optional MSI. Verify the download against `SHA256SUMS.txt` before running it. The `.exe` installs for the current user (no administrator needed) and adds Loft to the Start menu. Settings, models and indexes are kept in `%APPDATA%\com.loft.desktop`. The installer is unsigned, so Windows SmartScreen may warn: choose More info, then Run anyway.
 
-**macOS and Linux.** No installer in this release yet. Build from source using the steps below.
+**macOS and Linux.** No installer in this release yet. Build from source: see [Build](#build).
 
 ## Quick start
 
@@ -57,6 +59,18 @@ The notch UI on its own, with mock data and no Rust: `npm run dev` → http://lo
 In the app: **Settings** (the gear) → **Set up** under "Recommended setup" (or download and select a chat model and an embedding model yourself) → **Folders** → add a folder → **Ask**. Ctrl/Cmd+Shift+Space summons the notch. [`sample-docs/`](sample-docs/) is a small folder for trying this. Its `scans/` hold a picture and a scanned PDF, to try OCR on Windows.
 
 These builds are unsigned. macOS and Windows may warn you the first time. The app is not damaged. See [First open](docs/first-open.md). Installers and the per-platform steps are in [Building](docs/building.md).
+
+## Build
+
+Each script checks for Node.js and Rust, runs `npm install` and `npm run fetch-llama` if they have not been run yet, builds a release, and prints where the result was written. Run the one-time steps yourself first if you prefer; the scripts skip them when they are already done.
+
+| System | Command | Output |
+|---|---|---|
+| Windows x64 | `scripts\win-build.bat` | `src-tauri\target\release\bundle\` (installer) |
+| macOS, Apple Silicon | `scripts/macos/build.sh` | `src-tauri/target/release/bundle/macos/Loft.app` and `.../bundle/dmg/Loft_<version>_aarch64.dmg` |
+| Linux x64 | `scripts/linux/build.sh` | `src-tauri/target/release/bundle/deb/Loft_<version>_amd64.deb` and `.../bundle/appimage/Loft_<version>_amd64.AppImage` |
+
+Prerequisites (MSVC tools on Windows, Xcode command-line tools on macOS, the system packages on Linux), signing, and the Windows release script `scripts\windows\release.bat` are in [Building](docs/building.md).
 
 <p align="center">
   <img src="docs/screenshots/answer.png" width="760" alt="Loft on Linux: an answer, the sources drawer open under it, and CPU named in the corner" />
@@ -202,6 +216,8 @@ scripts/
   icons.mjs               # src-tauri/icons from app-icon.svg (`npm run icons`)
   windows/release.bat     # a Windows release: version, checks, installer -> releases/windows/<version>/
   win-dev.bat, win-build.bat, msvc-env.bat   # Windows build environment
+  macos/build.sh          # a macOS release build: Loft.app and the .dmg
+  linux/build.sh          # a Linux release build: the .deb and the AppImage
 docs/                     # how it works, building, engines, testing, known gaps
 app-icon.svg              # the icon's design: every size in src-tauri/icons is made from it
 releases/                 # made by the release scripts, one folder per platform (not checked in)
